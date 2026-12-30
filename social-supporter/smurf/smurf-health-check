@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Read-only health check for smurf. No sudo, changes nothing.
+
+First line is HEALTHY or ATTENTION, then only the problems, each with a suggested
+action. Known long-standing failures are listed on "known:" lines and do not turn
+the result into ATTENTION; neither do "note:" lines (a brief, recovered link flap).
+--verbose prints every check and its value.
+"""
+import argparse
+import glob
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime, timedelta
+
+NIC = "enp42s0"
+NIC_SPEED = 1000
+KNOWN_FAILED_UNITS = {"systemd-networkd-wait-online.service"}
+WEB_UNITS = ["sealedbox.service", "nginx.service"]
+BACKUP_UNIT = "sealedbox-backup.service"
+BACKUP_MAX_AGE = timedelta(hours=26)
+CLOUDFLARED_BIN = "/home/jerneker/bin/cloudflared"
+LIMITS = {"disk_pct": 85, "inode_pct": 85, "mem_available_pct": 10, "swap_used_pct": 50, "load_per_core": 1.5,
+          "cpu_temp": 85.0, "gpu_temp": 85.0, "ssd_temp": 70.0}
+# Kernel messages worth a look. Routine firewall noise is dropped before matching.
+KERNEL_BAD = re.compile(
+    r"I/O error|Buffer I/O|blk_update_request|critical medium error|EXT4-fs (error|warning)|BTRFS (error|critical)|XFS.*(error|corrupt)"
+    r"|Remounting filesystem read-only|nvme.*(timeout|reset|failed|error)|ata\d+.*(error|failed|exception)"
+    r"|Machine check|mce:|Hardware Error|EDAC.*error|AER:|PCIe Bus Error"
+    r"|thermal.*(critical|throttl)|cpu clock throttled|Out of memory: Kill|oom-kill|oom_reaper"
+    r"|NVRM: Xid|fallen off the bus|soft lockup|hung_task|blocked for more than|BUG:|Oops|Call Trace"
+    r"|Link is Down|link down|NETDEV WATCHDOG|carrier lost",
+    re.IGNORECASE,
+)
+KERNEL_NOISE = re.compile(r"\[UFW (BLOCK|AUDIT|ALLOW|LIMIT)[^\]]*\]")
+LINK_EVENT = re.compile(rf"\b{NIC}: (?:NIC )?Link is (Down|Up)")
+FLAP_SECONDS = 30   # a drop that comes back within this is a flap, not a link loss
+FLAP_MAX_DOWNS = 3  # this many drops in 24 h is a problem even if each one recovered
+
+results = []  # (status, name, value, action); status is ok | problem | note | known
+
+
+def add(status, name, value, action=""):
+    results.append((status, name, value, action))
+
+
+def run(command, timeout=25):
+    """Return (exit code, stdout, stderr); code None when the command is missing or hangs."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env, errors="replace")
+        return done.returncode, done.stdout.strip(), done.stderr.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, "", ""
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def check(function):
+    try:
+        function()
+    except Exception as error:  # one broken check must not hide the others
+        add("problem", function.__name__.replace("check_", ""), f"check crashed: {type(error).__name__}: {error}", "fix the health check script")
+
+
+def check_uptime():
+    stat = read("/proc/stat") or ""
+    match = re.search(r"^btime (\d+)", stat, re.M)
+    if not match:
+        return add("problem", "uptime", "boot time unreadable", "check /proc/stat")
+    boot = datetime.fromtimestamp(int(match.group(1)))
+    up = datetime.now() - boot
+    value = f"up {up.days}d {up.seconds // 3600}h since {boot:%a %d %b %H:%M}"
+    code, out, _ = run(["journalctl", "--list-boots", "--no-pager"])
+    boots = [line for line in out.splitlines() if re.match(r"\s*-?\d+ ", line)] if code == 0 else []
+    if boots:
+        value += f"; {len(boots)} boots in journal"
+    if up >= timedelta(hours=24):
+        return add("ok", "uptime", value)
+    clean = "previous shutdown unknown"
+    if len(boots) > 1:
+        code, out, _ = run(["journalctl", "-b", "-1", "-n", "400", "--no-pager", "-o", "cat"])
+        if code == 0:
+            ended_clean = re.search(r"Journal stopped|Reached target .*(Reboot|Power-Off|Shutdown)", out)
+            clean = "previous shutdown was clean" if ended_clean else "previous boot did NOT shut down cleanly (crash or power loss?)"
+    add("problem", "uptime", f"rebooted within the last 24 h; {value}; {clean}",
+        "confirm the reboot was intended; if not, read `journalctl -b -1 -e` for the cause")
+
+
+def check_load():
+    load = [float(part) for part in (read("/proc/loadavg") or "0 0 0").split()[:3]]
+    cores = os.cpu_count() or 1
+    value = f"{load[0]:.2f} {load[1]:.2f} {load[2]:.2f} on {cores} cores"
+    if load[2] > cores * LIMITS["load_per_core"]:
+        add("problem", "load", f"15-min load {load[2]:.1f} is above {LIMITS['load_per_core']}x the {cores} cores",
+            "find the busy processes with `ps -eo pcpu,pid,user,comm --sort=-pcpu | head`")
+    else:
+        add("ok", "load", value)
+
+
+def check_memory():
+    info = {}
+    for line in (read("/proc/meminfo") or "").splitlines():
+        key, _, rest = line.partition(":")
+        info[key] = int(rest.split()[0]) if rest.split() else 0
+    total, available = info.get("MemTotal", 0), info.get("MemAvailable", 0)
+    if not total:
+        return add("problem", "memory", "/proc/meminfo unreadable", "check manually with `free -m`")
+    pct = 100 * available / total
+    value = f"{available // 1024} MiB available of {total // 1024} MiB ({pct:.0f}%)"
+    if pct < LIMITS["mem_available_pct"]:
+        add("problem", "memory", value, "find what is using memory with `ps -eo rss,pid,comm --sort=-rss | head`")
+    else:
+        add("ok", "memory", value)
+    swap_total, swap_free = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+    if not swap_total:
+        return add("ok", "swap", "no swap configured")
+    used_pct = 100 * (swap_total - swap_free) / swap_total
+    value = f"{(swap_total - swap_free) // 1024} MiB used of {swap_total // 1024} MiB ({used_pct:.0f}%)"
+    if used_pct > LIMITS["swap_used_pct"]:
+        add("problem", "swap", value, "memory pressure: find the largest processes and stop or restart them")
+    else:
+        add("ok", "swap", value)
+
+
+def check_disks():
+    for flag, name, limit in (("-P", "disk", LIMITS["disk_pct"]), ("-iP", "inodes", LIMITS["inode_pct"])):
+        code, out, _ = run(["df", flag, "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs"])
+        if code is None or not out:
+            add("problem", name, "df failed", "run `df -h` manually")
+            continue
+        values, full = [], []
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 6 or not parts[4].rstrip("%").isdigit():
+                continue
+            pct, mount = int(parts[4].rstrip("%")), parts[5]
+            values.append(f"{mount} {pct}%")
+            if pct >= limit:
+                full.append(f"{mount} {pct}%")
+        if full:
+            add("problem", name, f"{name} nearly full: " + ", ".join(full),
+                "free space (`sudo du -xh / | sort -h | tail`, old logs, docker images)" if name == "disk" else "delete directories holding huge numbers of small files")
+        else:
+            add("ok", name, ", ".join(values) or "no filesystems listed")
+
+
+def check_temperatures():
+    seen = []
+    hot = []
+    for directory in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        chip = read(os.path.join(directory, "name")) or "?"
+        for path in sorted(glob.glob(os.path.join(directory, "temp*_input"))):
+            raw = read(path)
+            if raw is None or not raw.lstrip("-").isdigit():
+                continue
+            degrees = int(raw) / 1000
+            label = read(path.replace("_input", "_label")) or os.path.basename(path).replace("_input", "")
+            if chip == "nvme":
+                limit = LIMITS["ssd_temp"]
+            elif chip in ("k10temp", "coretemp", "zenpower"):
+                limit = LIMITS["cpu_temp"]
+            else:
+                limit = 90.0
+            seen.append(f"{chip} {label} {degrees:.0f}°C")
+            if degrees >= limit:
+                hot.append(f"{chip} {label} {degrees:.0f}°C (limit {limit:.0f})")
+    if shutil.which("nvidia-smi"):
+        code, out, _ = run(["nvidia-smi", "--query-gpu=name,temperature.gpu", "--format=csv,noheader,nounits"])
+        if code == 0 and out:
+            for line in out.splitlines():
+                name, _, temp = line.rpartition(",")
+                if temp.strip().isdigit():
+                    seen.append(f"GPU {name.strip()} {temp.strip()}°C")
+                    if int(temp) >= LIMITS["gpu_temp"]:
+                        hot.append(f"GPU {name.strip()} {temp.strip()}°C (limit {LIMITS['gpu_temp']:.0f})")
+        else:
+            seen.append("GPU temperature unreadable (nvidia-smi failed)")
+    else:
+        seen.append("GPU: nvidia-smi not installed")
+    if hot:
+        add("problem", "temperatures", "hot: " + ", ".join(hot), "check fans, airflow and dust; see what is loading the machine")
+    else:
+        add("ok", "temperatures", ", ".join(seen) or "no sensors readable without sudo")
+    if shutil.which("smartctl"):
+        code, out, _ = run(["smartctl", "-H", "/dev/nvme0"])
+        if code == 0 and "PASSED" in out:
+            add("ok", "smart", "nvme0 SMART health PASSED")
+        elif code == 0 or (code is not None and re.search(r"FAILED", out)):
+            add("problem", "smart", "nvme0 SMART health is not PASSED", "run `sudo smartctl -a /dev/nvme0` and plan a disk replacement")
+        else:
+            add("ok", "smart", "unreadable without sudo")
+    else:
+        add("ok", "smart", "smartctl not installed (SSD temperature comes from hwmon)")
+
+
+def failed_units(user):
+    command = ["systemctl"] + (["--user"] if user else []) + ["--failed", "--no-legend", "--plain", "--no-pager"]
+    code, out, _ = run(command)
+    if code != 0:
+        return None
+    return [line.split()[0] for line in out.splitlines() if line.split()]
+
+
+def check_failed_units():
+    for user in (False, True):
+        name = "failed user units" if user else "failed system units"
+        units = failed_units(user)
+        if units is None:
+            add("problem", name, "systemctl could not list failed units", "run `systemctl --failed` manually")
+            continue
+        known = [unit for unit in units if unit in KNOWN_FAILED_UNITS]
+        new = [unit for unit in units if unit not in KNOWN_FAILED_UNITS]
+        flag = "--user " if user else ""
+        if new:
+            add("problem", name, ", ".join(new), f"inspect with `systemctl {flag}status <unit>` and `journalctl {flag}-u <unit> -e`, then restart or fix it")
+        for unit in known:
+            add("known", name, f"{unit} is still failed (long-standing, known)",
+                "harmless while the network works; fix by disabling it or setting RequiredForOnline for the unused links")
+        if not units:
+            add("ok", name, "none")
+
+
+def check_updates():
+    code, out, _ = run(["apt", "list", "--upgradable"], timeout=60)
+    packages = [line for line in out.splitlines() if "[upgradable from" in line] if code == 0 else None
+    security = None
+    if packages is not None:
+        total = len(packages)
+        security = [line.split("/")[0] for line in packages if "-security" in line.split(" ")[0]]
+        value = f"{total} pending, {len(security)} security"
+    else:
+        notifier = read("/var/lib/update-notifier/updates-available") or ""
+        total_match = re.search(r"(\d+) updates? can be applied", notifier)
+        security_match = re.search(r"(\d+) of these updates? (is a|are) standard security", notifier)
+        if not total_match:
+            return add("ok", "updates", "pending updates unreadable without sudo")
+        total = int(total_match.group(1))
+        security = ["?"] * int(security_match.group(1)) if security_match else []
+        value = f"{total} pending, {len(security)} security (from update-notifier)"
+    if security:
+        names = ", ".join(sorted(set(security))[:6])
+        add("problem", "updates", f"{value}: {names}" if "?" not in names else value,
+            "run `sudo apt update && sudo apt upgrade`, or wait for the next unattended-upgrades run")
+    else:
+        add("ok", "updates", value)
+
+
+def check_unattended_upgrades():
+    config = ""
+    for path in sorted(glob.glob("/etc/apt/apt.conf.d/*")):
+        config += (read(path) or "") + "\n"
+    setting = re.search(r'^\s*APT::Periodic::Unattended-Upgrade\s+"(\d+)"', config, re.M)
+    periodic = bool(setting and setting.group(1) != "0")
+    _, timer, _ = run(["systemctl", "is-enabled", "apt-daily-upgrade.timer"])
+    value = f"APT::Periodic::Unattended-Upgrade={'on' if periodic else 'off'}, apt-daily-upgrade.timer {timer or 'unknown'}"
+    if periodic and timer == "enabled":
+        add("ok", "unattended-upgrades", "enabled (" + value + ")")
+    else:
+        add("problem", "unattended-upgrades", "not enabled: " + value, "run `sudo dpkg-reconfigure -plow unattended-upgrades`")
+
+
+def check_reboot_required():
+    if os.path.exists("/var/run/reboot-required"):
+        packages = (read("/var/run/reboot-required.pkgs") or "").split()
+        detail = f" ({', '.join(sorted(set(packages))[:5])})" if packages else ""
+        add("problem", "reboot-required", "a reboot is required" + detail, "reboot at a quiet time with `sudo reboot`")
+    else:
+        add("ok", "reboot-required", "no")
+
+
+def check_firewall():
+    code, out, _ = run(["ufw", "status"])
+    if code == 0 and out:
+        state = out.splitlines()[0]
+        if "inactive" in state:
+            add("problem", "firewall", "ufw is inactive", "run `sudo ufw enable`")
+        else:
+            add("ok", "firewall", state)
+        return
+    config = read("/etc/ufw/ufw.conf")
+    _, service, _ = run(["systemctl", "is-active", "ufw.service"])
+    if config is None:
+        return add("ok", "firewall", f"unreadable without sudo (ufw.service {service or 'unknown'})")
+    enabled = re.search(r"^ENABLED=yes", config, re.M | re.I)
+    value = f"live rules unreadable without sudo; ufw.conf ENABLED={'yes' if enabled else 'no'}, ufw.service {service or 'unknown'}"
+    if enabled and service == "active":
+        add("ok", "firewall", value)
+    else:
+        add("problem", "firewall", value, "check with `sudo ufw status verbose` and enable it with `sudo ufw enable`")
+
+
+def unit_state(unit, user=False):
+    _, out, _ = run(["systemctl"] + (["--user"] if user else []) + ["is-active", unit])
+    return out or "unknown"
+
+
+def check_ssh():
+    states = {unit: unit_state(unit) for unit in ("ssh.service", "ssh.socket")}
+    value = ", ".join(f"{unit} {state}" for unit, state in states.items())
+    if "active" in states.values():
+        add("ok", "ssh", value)
+    else:
+        add("problem", "ssh", value, "run `sudo systemctl status ssh` from the console and restart it")
+
+
+def check_nic():
+    state = read(f"/sys/class/net/{NIC}/operstate")
+    speed = read(f"/sys/class/net/{NIC}/speed")
+    if state is None:
+        return add("problem", "nic", f"{NIC} not found", "check `ip -br link` for the active interface")
+    value = f"{NIC} {state}, {speed or '?'} Mbps"
+    if state != "up":
+        add("problem", "nic", value, "check the cable and switch port")
+    elif speed != str(NIC_SPEED):
+        add("problem", "nic", f"{value} (expected {NIC_SPEED})", "reseat or replace the ethernet cable, try another switch port")
+    else:
+        add("ok", "nic", value)
+
+
+def brief_link_flaps(lines):
+    """Note text when every NIC link drop in `lines` recovered quickly and the link is fine now, else None."""
+    events = []
+    for line in lines:
+        match = LINK_EVENT.search(line)
+        if match:
+            try:
+                events.append((datetime.fromisoformat(line.split(" ", 1)[0]), match.group(1)))
+            except ValueError:
+                return None
+    downs = [index for index, (_, kind) in enumerate(events) if kind == "Down"]
+    if not downs or len(downs) >= FLAP_MAX_DOWNS:
+        return None
+    if read(f"/sys/class/net/{NIC}/operstate") != "up" or read(f"/sys/class/net/{NIC}/speed") != str(NIC_SPEED):
+        return None
+    flaps = []
+    for index in downs:
+        if index + 1 >= len(events) or events[index + 1][1] != "Up":
+            return None
+        gap = (events[index + 1][0] - events[index][0]).total_seconds()
+        if not 0 <= gap <= FLAP_SECONDS:
+            return None
+        flaps.append(f"{events[index][0]:%H:%M} (back after {gap:.0f} s)")
+    return f"{NIC} link dropped briefly at {', '.join(flaps)} in the last 24 h; it is up at {NIC_SPEED} Mbps now"
+
+
+def check_journal():
+    code, out, _ = run(["journalctl", "-k", "--since", "-24h", "--no-pager", "-o", "short-iso"], timeout=60)
+    if code != 0:
+        return add("ok", "journal", "kernel journal unreadable without sudo")
+    lines = [line for line in out.splitlines() if not KERNEL_NOISE.search(line)]
+    flap = brief_link_flaps(lines)
+    if flap:
+        add("note", "nic link", flap, "none needed; if it keeps happening, reseat or replace the ethernet cable")
+        lines = [line for line in lines if not LINK_EVENT.search(line)]
+    hits = {}
+    for line in lines:
+        if not KERNEL_BAD.search(line):
+            continue
+        stamp, _, rest = line.partition(" ")
+        message = rest.split("kernel: ", 1)[-1].strip()
+        key = re.sub(r"\d+", "N", message)[:140]
+        entry = hits.setdefault(key, {"count": 0, "first": stamp[11:16], "text": message[:140]})
+        entry["count"] += 1
+    if not hits:
+        return add("ok", "journal", f"no hardware, disk, filesystem or network errors in 24 h ({len(lines)} kernel lines after dropping firewall noise)")
+    shown = sorted(hits.values(), key=lambda entry: -entry["count"])[:5]
+    text = "; ".join(f"{entry['count']}x from {entry['first']}: {entry['text']}" for entry in shown)
+    more = f"; and {len(hits) - 5} more kinds" if len(hits) > 5 else ""
+    add("problem", "journal", f"kernel errors in the last 24 h: {text}{more}",
+        "read `journalctl -k --since -24h | grep -v UFW` and check the device named in the message")
+
+
+def check_web_services():
+    for unit in WEB_UNITS:
+        state = unit_state(unit)
+        if state == "active":
+            add("ok", unit, "active")
+        else:
+            add("problem", unit, state, f"run `systemctl status {unit}` and `sudo systemctl restart {unit}`")
+    found = []
+    for user in (False, True):
+        code, out, _ = run(["systemctl"] + (["--user"] if user else []) + ["list-units", "--all", "--no-legend", "--plain", "--no-pager", "*zerooverhead*"])
+        for line in out.splitlines() if code == 0 else []:
+            parts = line.split()
+            if len(parts) >= 4 and not parts[0].endswith((".timer", ".socket")):
+                found.append((parts[0], parts[2], parts[3], user))
+    if not found:
+        return add("ok", "zerooverhead", "no dedicated unit; served by nginx.service")
+    for unit, active, sub, user in found:
+        oneshot_done = unit.endswith(".service") and active == "inactive" and sub == "dead"
+        if active == "active" or oneshot_done:
+            add("ok", unit, f"{active} ({sub})")
+        else:
+            add("problem", unit, f"{active} ({sub})", f"run `systemctl {'--user ' if user else ''}status {unit}`")
+
+
+def check_cloudflared():
+    state = unit_state("cloudflared.service", user=True)
+    code, out, _ = run(["pgrep", "-f", "-u", str(os.getuid()), CLOUDFLARED_BIN])
+    running = code == 0 and bool(out)
+    value = f"user service {state}, process {'running' if running else 'not running'}"
+    if state == "active" and running:
+        add("ok", "cloudflared", value)
+    else:
+        add("problem", "cloudflared", value, "run `systemctl --user restart cloudflared.service` and read `journalctl --user -u cloudflared -e`")
+
+
+def check_timers():
+    for timer in ("sealedbox-stats-export.timer", "sealedbox-backup.timer"):
+        _, enabled, _ = run(["systemctl", "is-enabled", timer])
+        active = unit_state(timer)
+        value = f"{enabled or 'unknown'}, {active}"
+        if enabled == "enabled" and active == "active":
+            add("ok", timer, value)
+        else:
+            add("problem", timer, value, f"run `sudo systemctl enable --now {timer}`")
+
+
+def check_backup():
+    code, out, _ = run(["journalctl", "-u", BACKUP_UNIT, "--since", "-8 days", "--no-pager", "-o", "short-unix"], timeout=60)
+    if code != 0:
+        return add("problem", "backup", "backup journal unreadable", f"run `journalctl -u {BACKUP_UNIT} -e` manually")
+    # Split the journal into runs (each begins with "Starting ..."), then judge each run.
+    runs = []
+    for line in out.splitlines():
+        stamp, _, rest = line.partition(" ")
+        try:
+            moment = float(stamp)
+        except ValueError:
+            continue
+        if "Starting " in rest or not runs:
+            runs.append({"at": moment, "ok": False, "failed": False, "reason": ""})
+        current = runs[-1]
+        current["at"] = moment
+        message = rest.split(": ", 1)[-1]
+        if "Backup uploaded:" in rest:
+            current["ok"] = True
+        elif re.search(r"Failed with result|Failed to start|Main process exited, code=exited, status=[1-9]", rest):
+            current["failed"] = True
+        elif "Starting " not in rest and not current["reason"]:
+            current["reason"] = message[:120]
+    last_ok = max((entry["at"] for entry in runs if entry["ok"]), default=None)
+    failures = [entry for entry in runs if entry["failed"] and not entry["ok"]]
+    last_fail = failures[-1]["at"] if failures else None
+    reason = f" ({failures[-1]['reason']})" if failures and failures[-1]["reason"] else ""
+    fmt = lambda moment: datetime.fromtimestamp(moment).strftime("%a %d %b %H:%M")
+    now = time.time()
+    action = f"read `journalctl -u {BACKUP_UNIT} -e`, fix the cause, then run `sudo systemctl start {BACKUP_UNIT}`"
+    if last_ok is None:
+        detail = f"; last failure {fmt(last_fail)}{reason}" if last_fail else ""
+        return add("problem", "backup", f"no successful upload in the last 8 days{detail}", action)
+    age_hours = (now - last_ok) / 3600
+    value = f"last upload {fmt(last_ok)} ({age_hours:.0f} h ago)"
+    if last_fail and last_fail > last_ok:
+        add("problem", "backup", f"latest run FAILED at {fmt(last_fail)}{reason}; {value}", action)
+    elif now - last_ok > BACKUP_MAX_AGE.total_seconds():
+        add("problem", "backup", f"{value}, older than {BACKUP_MAX_AGE.total_seconds() / 3600:.0f} h", action)
+    else:
+        earlier = f"; an earlier failure at {fmt(last_fail)} was followed by this success" if last_fail and now - last_fail < 86400 else ""
+        add("ok", "backup", value + earlier)
+
+
+CHECKS = [check_uptime, check_load, check_memory, check_disks, check_temperatures, check_failed_units, check_updates,
+          check_unattended_upgrades, check_reboot_required, check_firewall, check_ssh, check_nic, check_journal,
+          check_web_services, check_cloudflared, check_timers, check_backup]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--verbose", "-v", action="store_true", help="print every check and its value")
+    args = parser.parse_args()
+    for function in CHECKS:
+        check(function)
+    problems = [result for result in results if result[0] == "problem"]
+    print("ATTENTION" if problems else "HEALTHY")
+    for status, name, value, action in results:
+        if status == "problem":
+            print(f"- {name}: {value}\n  action: {action}")
+    for status, name, value, action in results:
+        if status in ("note", "known"):
+            print(f"{status}: {name}: {value}\n  action: {action}")
+    if args.verbose:
+        print("\nAll checks:")
+        labels = {"ok": "ok", "problem": "PROBLEM", "note": "note", "known": "known"}
+        for status, name, value, _ in results:
+            print(f"  [{labels[status]}] {name}: {value}")
+
+
+if __name__ == "__main__":
+    main()

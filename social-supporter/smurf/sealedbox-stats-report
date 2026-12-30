@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Read-only analytics summary for sealedbox.cz and zerooverhead.dev.
+
+Reads only the exported copy (default /var/lib/sealedbox-stats/stats.sqlite),
+opened read-only. Never touches the live shop database.
+
+  sealedbox-stats-report --hours 24        # morning brief
+  sealedbox-stats-report --since-morning   # evening report (since 07:00 Europe/Prague)
+"""
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+DEFAULT_DB = "/var/lib/sealedbox-stats/stats.sqlite"
+EXPORT_CMD = ["sudo", "-n", "/usr/local/sbin/sealedbox-stats-export"]
+PRAGUE = ZoneInfo("Europe/Prague")
+UTC = timezone.utc
+SITES = [("sealedbox", "sealedbox.cz"), ("zerooverhead", "zerooverhead.dev")]
+STALE_EXPORT = timedelta(hours=2)
+MORNING_HOUR = 7
+COLUMNS = ("id, site, ts, visitor_hash, event, path, product_id, referrer, lang, device, target, qty, meta")
+
+
+def parse_ts(text):
+    """Parse a stored timestamp (ISO with Z, or SQLite 'YYYY-MM-DD HH:MM:SS' in UTC)."""
+    if not text:
+        return None
+    text = str(text).strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def parse_cli_time(text):
+    """CLI times without a zone are Europe/Prague."""
+    parsed = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    return (parsed.replace(tzinfo=PRAGUE) if parsed.tzinfo is None else parsed).astimezone(UTC)
+
+
+def iso_z(moment):
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def prague(moment, with_date=True):
+    local = moment.astimezone(PRAGUE)
+    return local.strftime("%d %b %H:%M %Z" if with_date else "%H:%M %Z")
+
+
+def product_name(product_id):
+    return " ".join(word.capitalize() for word in (product_id or "?").split("-"))
+
+
+def try_export():
+    try:
+        result = subprocess.run(EXPORT_CMD, capture_output=True, timeout=60)
+        return None if result.returncode == 0 else f"exit {result.returncode}"
+    except (OSError, subprocess.SubprocessError) as error:
+        return type(error).__name__
+
+
+def error_excerpt(meta, limit=110):
+    text = (meta or "").strip()
+    extra = ""
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            text = str(data.get("msg") or "")
+            extra = " ".join(str(data[key]) for key in ("kind", "browser", "os") if data.get(key))
+        except (ValueError, AttributeError):
+            pass
+    text = " ".join(text.split()) or "(no message)"
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return f"{text} [{extra}]" if extra else text
+
+
+def counts(values, order=()):
+    counter = Counter(values)
+    keys = [key for key in order if key in counter] + sorted(
+        (key for key in counter if key not in order), key=lambda key: (-counter[key], key)
+    )
+    return {key: counter[key] for key in keys}
+
+
+def summarize(events, site, stock_alerts):
+    """Numbers for one site over a list of event rows (already limited to the window)."""
+    rows = [event for event in events if event["site"] == site]
+    by_event = lambda name: [event for event in rows if event["event"] == name]
+    pageviews = by_event("pageview")
+    referrers = Counter((event["referrer"] or "").strip() or "direct" for event in pageviews)
+    out = {
+        "visitors": len({event["visitor_hash"] for event in pageviews}),
+        "pageviews": len(pageviews),
+        "lang": counts((event["lang"] or "unknown" for event in pageviews), ("cs", "en")),
+        "device": counts((event["device"] or "unknown" for event in pageviews), ("desktop", "mobile", "tablet")),
+        "referrers": dict(sorted(referrers.items(), key=lambda item: (-item[1], item[0]))),
+        "not_found": len(by_event("not_found")),
+        "js_errors": len(by_event("js_error")),
+    }
+    if site == "sealedbox":
+        qty = lambda event: event["qty"] if isinstance(event["qty"], int) and event["qty"] > 0 else 1
+        carts = by_event("add_to_cart")
+        orders = {}
+        for event in by_event("order_placed"):
+            order = orders.setdefault((event["ts"], event["visitor_hash"]), {"ts": event["ts"], "items": []})
+            order["items"].append({"product_id": event["product_id"], "qty": qty(event)})
+        products = {}
+        slot = lambda pid: products.setdefault(pid or "?", {"views": 0, "add_to_cart": 0, "ordered": 0, "restock_alerts": 0})
+        for event in by_event("product_view"):
+            slot(event["product_id"])["views"] += 1
+        for event in carts:
+            slot(event["product_id"])["add_to_cart"] += qty(event)
+        for event in by_event("order_placed"):
+            slot(event["product_id"])["ordered"] += qty(event)
+        # Restock signups: stock_alerts rows are the record; restock_alert events are the
+        # analytics echo of the same signup, so take the larger of the two per product.
+        alert_events = Counter(event["product_id"] or "?" for event in by_event("restock_alert"))
+        alert_rows = Counter(alert["product_id"] or "?" for alert in stock_alerts)
+        for pid in set(alert_events) | set(alert_rows):
+            slot(pid)["restock_alerts"] = max(alert_events[pid], alert_rows[pid])
+        out.update(
+            product_views=len(by_event("product_view")),
+            add_to_cart_actions=len(carts),
+            add_to_cart_units=sum(qty(event) for event in carts),
+            checkout_starts=len(by_event("checkout_start")),
+            orders=len(orders),
+            order_list=sorted(orders.values(), key=lambda order: order["ts"]),
+            restock_alerts=sum(product["restock_alerts"] for product in products.values()),
+            products=dict(sorted(products.items())),
+        )
+    else:
+        out.update(
+            section_reach=counts((event["target"] or "?") for event in by_event("section_view")),
+            # Reach = distinct visitors who saw the section.
+            section_visitors=counts(
+                target for target, _ in {(event["target"] or "?", event["visitor_hash"]) for event in by_event("section_view")}
+            ),
+            cta_clicks=counts((event["target"] or "?") for event in by_event("cta_click")),
+        )
+    return out
+
+
+def incidents(events, name):
+    return [
+        {"ts": event["ts"], "site": event["site"], "path": event["path"], "detail": error_excerpt(event["meta"]) if name == "js_error" else (f"from {event['referrer']}" if event["referrer"] else "")}
+        for event in events
+        if event["event"] == name
+    ]
+
+
+def build_report(db_path, start, end, label, now):
+    week_start = end - timedelta(days=7)
+    uri = "file:" + db_path.replace("?", "%3f").replace("#", "%23") + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        load_from = iso_z(min(start, week_start))
+        all_events = [
+            dict(row)
+            for row in connection.execute(
+                f"SELECT {COLUMNS} FROM analytics_events WHERE ts >= ? AND ts <= ? ORDER BY ts, id", (load_from, iso_z(end))
+            )
+        ]
+        alerts = [dict(row) for row in connection.execute("SELECT product_id, created_at FROM stock_alerts")]
+        meta = connection.execute("SELECT exported_at FROM export_meta ORDER BY exported_at DESC LIMIT 1").fetchone()
+    finally:
+        connection.close()
+
+    def window(since):
+        events = [event for event in all_events if iso_z(since) <= event["ts"]]
+        stock = [alert for alert in alerts if (created := parse_ts(alert["created_at"])) and since <= created <= end]
+        return events, stock
+
+    exported_at = parse_ts(meta["exported_at"]) if meta else None
+    age = (now - exported_at) if exported_at else None
+    report = {
+        "window": {"label": label, "start": iso_z(start), "end": iso_z(end)},
+        "export": {
+            "exported_at": iso_z(exported_at) if exported_at else None,
+            "age_minutes": round(age.total_seconds() / 60) if age is not None else None,
+            "stale": age is None or age > STALE_EXPORT,
+        },
+        "sites": {},
+        "seven_days": {"label": "last 7×24 h", "start": iso_z(week_start), "end": iso_z(end), "sites": {}},
+    }
+    events, stock = window(start)
+    week_events, week_stock = window(week_start)
+    for site, _ in SITES:
+        report["sites"][site] = summarize(events, site, stock)
+        week = summarize(week_events, site, week_stock)
+        for key in ("order_list", "products", "referrers"):
+            week.pop(key, None)
+        report["seven_days"]["sites"][site] = week
+    report["not_found"] = incidents(events, "not_found")
+    report["js_errors"] = incidents(events, "js_error")
+    return report
+
+
+def join_counts(mapping, empty="none"):
+    return " · ".join(f"{key} {value}" for key, value in mapping.items()) or empty
+
+
+def render(report, export_note):
+    display = dict(SITES)
+    when = lambda ts: prague(parse_ts(ts))
+    lines = []
+    win = report["window"]
+    lines.append(f"Site stats, {win['label']}: {when(win['start'])} to {when(win['end'])}")
+    export = report["export"]
+    if export["exported_at"]:
+        line = f"Export: {when(export['exported_at'])} ({export['age_minutes']} min old)"
+        if export["stale"]:
+            line += "  WARN: export is older than 2 h, numbers may be out of date"
+    else:
+        line = "Export: WARN: no export timestamp found"
+    lines.append(line)
+    if export_note:
+        lines.append(f"Note: export refresh failed ({export_note}); using the existing copy")
+
+    for site, name in SITES:
+        data = report["sites"][site]
+        lines += ["", name]
+        if not data["pageviews"] and not any(data.get(key) for key in ("orders", "add_to_cart_actions", "checkout_starts", "restock_alerts", "section_reach", "cta_clicks")):
+            lines.append("  no visits in this window")
+            continue
+        lines.append(f"  visitors {data['visitors']} · pageviews {data['pageviews']}")
+        lang = {"cs": 0, "en": 0, **data["lang"]}
+        lines.append("  language: " + join_counts({("CZ" if key == "cs" else key.upper() if key == "en" else key): value for key, value in lang.items()}))
+        device = {"desktop": 0, "mobile": 0, **data["device"]}
+        lines.append("  device: " + join_counts(device))
+        top = list(data["referrers"].items())[:6]
+        lines.append("  referrers: " + (", ".join(f"{key} {value}" for key, value in top) or "none"))
+        if site == "sealedbox":
+            lines.append(
+                f"  funnel: product views {data['product_views']} · add-to-cart {data['add_to_cart_actions']} actions"
+                f" ({data['add_to_cart_units']} units) · checkout starts {data['checkout_starts']} · orders {data['orders']}"
+            )
+            if data["order_list"]:
+                lines.append("  orders:")
+                for order in data["order_list"]:
+                    items = ", ".join(f"{item['qty']}× {product_name(item['product_id'])}" for item in order["items"])
+                    lines.append(f"    {when(order['ts'])}: {items}")
+            if data["products"]:
+                lines.append("  products (views / add-to-cart units / ordered units):")
+                for pid, product in data["products"].items():
+                    lines.append(f"    {product_name(pid)}: {product['views']} / {product['add_to_cart']} / {product['ordered']}")
+            signups = {product_name(pid): product["restock_alerts"] for pid, product in data["products"].items() if product["restock_alerts"]}
+            lines.append("  restock-alert signups: " + (", ".join(f"{key} {value}" for key, value in signups.items()) or "none"))
+        else:
+            reach = ", ".join(f"{target} {data['section_visitors'].get(target, 0)}" for target in data["section_reach"])
+            lines.append("  section reach (visitors): " + (reach or "none"))
+            lines.append("  CTA clicks: " + (", ".join(f"{key} {value}" for key, value in data["cta_clicks"].items()) or "none"))
+
+    lines.append("")
+    for title, key in (("404s", "not_found"), ("JS errors", "js_errors")):
+        items = report[key]
+        if not items:
+            lines.append(f"{title}: none")
+            continue
+        lines.append(f"{title}: {len(items)}")
+        for item in items[:15]:
+            detail = f": {item['detail']}" if item["detail"] else ""
+            lines.append(f"  {when(item['ts'])} {display.get(item['site'], item['site'])} {item['path']}{detail}")
+        if len(items) > 15:
+            lines.append(f"  … and {len(items) - 15} more")
+
+    week = report["seven_days"]
+    lines += ["", f"7 days ({week['label']}, since {when(week['start'])}); visitors are counted per day"]
+    for site, name in SITES:
+        data = week["sites"][site]
+        line = f"  {name}: visitors {data['visitors']} · pageviews {data['pageviews']}"
+        if site == "sealedbox":
+            line += (
+                f" · add-to-cart {data['add_to_cart_actions']} ({data['add_to_cart_units']} units) · checkout starts {data['checkout_starts']}"
+                f" · orders {data['orders']} · restock signups {data['restock_alerts']}"
+            )
+        else:
+            line += f" · section views {sum(data['section_reach'].values())} · CTA clicks {sum(data['cta_clicks'].values())}"
+        line += f" · 404s {data['not_found']} · JS errors {data['js_errors']}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--hours", type=float, help="window: last N hours (default 24)")
+    group.add_argument("--since-morning", action="store_true", help="window: since 07:00 Europe/Prague today")
+    group.add_argument("--since", help="window start, ISO time (Europe/Prague unless a zone is given)")
+    parser.add_argument("--until", help="window end, ISO time (default now)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--db", default=os.environ.get("SEALEDBOX_STATS_DB", DEFAULT_DB))
+    parser.add_argument("--no-export", action="store_true", help="do not try to refresh the export first")
+    args = parser.parse_args()
+
+    if os.path.realpath(args.db).startswith("/var/lib/sealedbox/"):
+        sys.exit("refusing to open the live shop database; use the exported copy")
+    export_note = None if args.no_export else try_export()
+    if not os.path.exists(args.db):
+        sys.exit(f"stats database not found: {args.db}")
+
+    now = datetime.now(UTC)
+    try:
+        end = parse_cli_time(args.until) if args.until else now
+        if args.since:
+            start, label = parse_cli_time(args.since), "custom window"
+        elif args.since_morning:
+            local = end.astimezone(PRAGUE)
+            morning = local.replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
+            if morning > local:
+                morning -= timedelta(days=1)
+            start, label = morning.astimezone(UTC), "since morning"
+        else:
+            hours = args.hours if args.hours is not None else 24
+            start, label = end - timedelta(hours=hours), f"last {hours:g} h"
+    except ValueError as error:
+        sys.exit(f"bad time argument: {error}")
+    if start >= end:
+        sys.exit("window start must be before its end")
+
+    try:
+        report = build_report(args.db, start, end, label, now)
+    except sqlite3.Error as error:
+        sys.exit(f"cannot read {args.db}: {error}")
+    if args.json:
+        report["export"]["refresh_error"] = export_note
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render(report, export_note))
+
+
+if __name__ == "__main__":
+    main()
