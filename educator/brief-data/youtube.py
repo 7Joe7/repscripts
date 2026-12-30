@@ -1,9 +1,15 @@
-"""Our own channels: totals, deltas, video health, new comments and Analytics."""
+"""Our own channels: totals, deltas, video health, new comments, Analytics and thumbnail reach."""
 from __future__ import annotations
 
+import csv
 import datetime as dt
+import io
+import json
 import os
+import re
+import statistics
 from collections import Counter
+from zoneinfo import ZoneInfo
 
 RECENT_UPLOAD_DAYS = 14
 FIRST_RUN_COMMENT_DAYS = 7
@@ -13,12 +19,38 @@ TOP_MOVERS = 5
 STATS = ("views", "likes", "comments")
 TOTALS = ("views", "subscribers", "video_count", "likes", "comments")
 ANALYTICS_SCOPES = {"yt-analytics", "yt-analytics.readonly"}
-IMPRESSIONS, CTR = "videoThumbnailImpressions", "videoThumbnailImpressionsClickRate"
+NO_SCOPE = "token has no yt-analytics scope"
+ANALYTICS_METRICS = {"views": "views", "estimatedMinutesWatched": "estimated_minutes_watched",
+                     "averageViewPercentage": "average_view_percentage"}
+ANALYTICS_BATCH = 200     # videos per query
+REACH_REPORTS = ("channel_reach_basic_a1", "channel_reach_combined_a1")  # in order of preference
+MAX_REPORTS = 200         # daily reports downloaded per channel and run
+MAX_REPORT_FAILURES = 3   # stop downloading after this many
+CTR_UNIT = ("video_thumbnail_impressions_ctr exactly as in the CSV, not converted; "
+            "whether it is a fraction or a percentage is unverified")
+PACIFIC = ZoneInfo("America/Los_Angeles")  # YouTube's reporting days
+REPORT_URL_RE = re.compile(r"https://(?:[a-z0-9-]+\.)*(?:googleapis|google|youtube)\.com/")
+ENABLE_URL_RE = re.compile(r"""https://console\.(?:developers|cloud)\.google\.com/apis/[^\s"'\\<>]+""")
 
 
 # --- small helpers ----------------------------------------------------------
 
+def activation_url(e):
+    """The page that enables a disabled Google API, if the error names one."""
+    text = getattr(e, "content", b"")
+    text = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+    try:
+        text = json.dumps(json.loads(text), ensure_ascii=False)  # undoes \u escapes in the URL
+    except ValueError:
+        pass
+    found = ENABLE_URL_RE.search(f"{text} {e}")
+    return found[0].rstrip(".,;)") if found else None
+
+
 def describe(e):
+    url = activation_url(e)
+    if url:  # the full message is long, and cutting it would lose the URL
+        return f"{type(e).__name__}: API disabled in the Google Cloud project; enable it at {url}"
     return f"{type(e).__name__}: {' '.join(str(e).split())}"[:300]
 
 
@@ -40,19 +72,23 @@ def batches(items, size=50):
 
 
 class Quota:
-    """Runs Data API requests and counts them."""
+    """Runs API requests and counts them.
+
+    The unit estimate is for the Data API; Analytics and Reporting have quotas of their own.
+    """
 
     def __init__(self):
         self.calls = Counter()
 
-    def run(self, method, request):
+    def run(self, method, request, retries=2):
         self.calls[method] += 1
-        return request.execute(num_retries=2)
+        return request.execute(num_retries=retries)
 
     def report(self):
         return {"calls": dict(sorted(self.calls.items())),
                 "estimated_units": sum(n * (100 if m == "search.list" else 1)
-                                       for m, n in self.calls.items())}
+                                       for m, n in self.calls.items()
+                                       if not m.startswith(("youtubeAnalytics.", "youtubereporting.")))}
 
 
 # --- auth (same pattern as check_stats.py) ----------------------------------
@@ -77,12 +113,12 @@ def build_service(name, version, creds):
 
 # --- channel and videos -----------------------------------------------------
 
-def pages(quota, method, make_request):
+def pages(quota, method, make_request, key="items"):
     """Yield the items of every page. Fails past MAX_PAGES instead of returning part of the data."""
     token = None
     for _ in range(MAX_PAGES):
         response = quota.run(method, make_request(token))
-        yield from response.get("items", [])
+        yield from response.get(key, [])
         token = response.get("nextPageToken")
         if not token:
             return
@@ -136,13 +172,18 @@ def video_problems(row, now):
     return problems
 
 
-def fetch_channel(yt, quota, channel_id, now):
+def fetch_own_channel(yt, quota, channel_id):
+    """The token's own channel. Raises if that is not the expected one."""
     items = quota.run("channels.list", yt.channels().list(
         part="snippet,statistics,contentDetails", mine=True)).get("items", [])
     if not items or items[0]["id"] != channel_id:
         raise RuntimeError(f"unexpected channel: {[i['id'] for i in items]}")
-    stats = items[0].get("statistics", {})
-    ids = fetch_uploads(yt, quota, items[0]["contentDetails"]["relatedPlaylists"]["uploads"])
+    return items[0]
+
+
+def fetch_channel(yt, quota, own, now):
+    stats = own.get("statistics", {})
+    ids = fetch_uploads(yt, quota, own["contentDetails"]["relatedPlaylists"]["uploads"])
     videos = {}
     for batch in batches(ids):
         for v in quota.run("videos.list", yt.videos().list(
@@ -252,27 +293,180 @@ def select_new(comments, seen, first_run_since):
 
 # --- analytics --------------------------------------------------------------
 
-def fetch_analytics(creds, end):
-    """Impressions and CTR per video for the 7 days ending `end`, only if the token allows it."""
-    granted = {s.rsplit("/", 1)[-1] for s in (creds.scopes or [])}
-    if not granted & ANALYTICS_SCOPES:
-        return {"status": "unavailable", "error": "token has no yt-analytics scope"}
-    start = end - dt.timedelta(days=6)
-    response = build_service("youtubeAnalytics", "v2", creds).reports().query(
-        ids="channel==MINE", startDate=start.isoformat(), endDate=end.isoformat(),
-        metrics=f"views,{IMPRESSIONS},{CTR}", dimensions="video", sort="-views",
-        maxResults=200).execute(num_retries=2)
-    names = [h["name"] for h in response["columnHeaders"]]
-    rows = [dict(zip(names, row)) for row in response.get("rows", [])]
-    return {"status": "ok", "start": start.isoformat(), "end": end.isoformat(),
-            "videos": {r["video"]: {"impressions": r[IMPRESSIONS], "ctr": r[CTR]} for r in rows}}
+def has_analytics_scope(creds):
+    return bool({s.rsplit("/", 1)[-1] for s in (creds.scopes or [])} & ANALYTICS_SCOPES)
 
 
-def pooled_ctr(analytics, ids):
-    """Total clicks / total impressions, in the API's own CTR unit; None without impressions."""
-    rows = [analytics["videos"][v] for v in ids if v in analytics["videos"]]
+def query_analytics(api, quota, ids, start, end):
+    """{video id: metrics} for one window. Videos the API returns no row for are left out."""
+    videos = {}
+    for batch in batches(ids, ANALYTICS_BATCH):
+        response = quota.run("youtubeAnalytics.reports.query", api.reports().query(
+            ids="channel==MINE", startDate=start.isoformat(), endDate=end.isoformat(),
+            metrics=",".join(ANALYTICS_METRICS), dimensions="video", sort="-views",
+            filters="video==" + ",".join(batch), maxResults=ANALYTICS_BATCH))
+        names = [h["name"] for h in response["columnHeaders"]]
+        for values in response.get("rows", []):
+            row = dict(zip(names, values))
+            videos[row["video"]] = {key: row[metric] for metric, key in ANALYTICS_METRICS.items()}
+    return videos
+
+
+def fetch_analytics(creds, quota, videos, end, fail):
+    """Per-video metrics for the 7 days ending `end` and since upload. Either window may fail alone."""
+    if not has_analytics_scope(creds):
+        return {"status": "unavailable", "error": NO_SCOPE}
+    api = build_service("youtubeAnalytics", "v2", creds)
+    # No views precede an upload, so one start date serves all videos. The extra day covers
+    # upload times being UTC while Analytics days are Pacific.
+    first = min((parse_time(v["published_at"]).date() for v in videos.values()), default=end)
+    result = {"status": "unavailable"}
+    for name, start in (("last_7_days", end - dt.timedelta(days=6)),
+                        ("since_upload", min(first - dt.timedelta(days=1), end))):
+        try:
+            window = {"status": "ok", "videos": query_analytics(api, quota, list(videos), start, end)}
+            result["status"] = "ok"
+        except Exception as e:
+            window = fail(e)
+            result.setdefault("error", window["error"])
+        result[name] = {"start": start.isoformat(), "end": end.isoformat(), **window}
+    if result["status"] == "ok":
+        result.pop("error", None)  # the failed window carries it
+    return result
+
+
+def pooled_view_percentage(videos, ids):
+    """Average view percentage over the ids that have views: weighted by views, and the median video."""
+    rows = [videos[v] for v in ids if v in videos and videos[v]["views"]]
+    if not rows:
+        return None
+    views = sum(r["views"] for r in rows)
+    return {"weighted": sum(r["views"] * r["average_view_percentage"] for r in rows) / views,
+            "median": statistics.median(r["average_view_percentage"] for r in rows),
+            "views": views, "videos": len(rows)}
+
+
+# --- impressions and CTR (Reporting API) ------------------------------------
+
+def reach_job(api, quota):
+    """The channel's reach report job. Created only if there is none; never deleted."""
+    usable = {t["id"] for t in pages(quota, "youtubereporting.reportTypes.list",
+                                     lambda token: api.reportTypes().list(pageToken=token),
+                                     key="reportTypes") if not t.get("deprecateTime")}
+    others = sorted(t for t in usable if t.startswith("channel_reach_"))
+    type_id = next((t for t in (*REACH_REPORTS, *others) if t in usable), None)
+    if type_id is None:
+        raise RuntimeError("no channel reach report type is available")
+    jobs = list(pages(quota, "youtubereporting.jobs.list",
+                      lambda token: api.jobs().list(pageToken=token), key="jobs"))
+    job = next((j for j in jobs if j["reportTypeId"] == type_id), None)
+    created = job is None
+    if created:
+        # Not retried: a retry after a lost response could create a second job.
+        job = quota.run("youtubereporting.jobs.create", api.jobs().create(
+            body={"reportTypeId": type_id, "name": f"brief-data {type_id}"}), retries=0)
+    return {"id": job["id"], "report_type": type_id, "created_at": job.get("createTime"),
+            "created_this_run": created}
+
+
+def newest_reports(reports):
+    """{Pacific day: report}, oldest first. A backfill replaces the earlier report for its day."""
+    newest = {}
+    for r in reports:
+        day = parse_time(r["startTime"][:19] + "Z").astimezone(PACIFIC).date().isoformat()
+        if day not in newest or r["createTime"].rstrip("Z") > newest[day]["createTime"].rstrip("Z"):
+            newest[day] = r
+    return dict(sorted(newest.items()))
+
+
+def authorized_session(creds):
+    from google.auth.transport.requests import AuthorizedSession
+    return AuthorizedSession(creds)
+
+
+def download_report(session, quota, url):
+    if not REPORT_URL_RE.match(url):  # the request carries our token
+        raise ValueError("report download URL is not a Google HTTPS address")
+    quota.calls["youtubereporting.media.download"] += 1
+    response = session.get(url, timeout=60, allow_redirects=False)
+    if response.status_code != 200:
+        raise RuntimeError(f"report download failed: HTTP {response.status_code}")
+    return response.content.decode("utf-8-sig")
+
+
+def parse_reach(text):
+    """[(video id, impressions, CTR as in the file)] from a reach report."""
+    rows = []
+    for row in csv.DictReader(io.StringIO(text)):
+        impressions = int(row["video_thumbnail_impressions"] or 0)
+        if impressions:  # without impressions there is no CTR
+            rows.append((row["video_id"], impressions, float(row["video_thumbnail_impressions_ctr"])))
+    return rows
+
+
+def reach_window(daily, days):
+    """Impressions and impression-weighted CTR per video over the given days."""
+    totals = {}
+    for day in days:
+        for vid, impressions, ctr in daily[day]:
+            total = totals.setdefault(vid, [0, 0.0])
+            total[0] += impressions
+            total[1] += impressions * ctr
+    return {"start": days[0] if days else None, "end": days[-1] if days else None, "days": days,
+            "videos": {vid: {"impressions": n, "ctr": weighted / n}
+                       for vid, (n, weighted) in totals.items()}}
+
+
+def fetch_reporting(creds, quota, fail, thumbnails_changed=None):
+    """Impressions and CTR per video. Creates the report job if needed, so verify the channel first."""
+    if not has_analytics_scope(creds):
+        return {"status": "unavailable", "error": NO_SCOPE}
+    job = None
+    try:
+        api = build_service("youtubereporting", "v1", creds)
+        job = reach_job(api, quota)
+        reports = {} if job["created_this_run"] else newest_reports(pages(
+            quota, "youtubereporting.jobs.reports.list",
+            lambda token: api.jobs().reports().list(jobId=job["id"], pageToken=token), key="reports"))
+        if not reports:
+            return {"status": "pending", "note": f"job created {(job['created_at'] or 'unknown')[:10]}",
+                    "job": job}
+        session = authorized_session(creds)
+    except Exception as e:
+        url = activation_url(e)
+        return {**fail(e), **({"enable_url": url} if url else {}), "job": job}
+
+    daily, used, failures, error = {}, [], 0, None
+    wanted = list(reversed(list(reports.items())))[:MAX_REPORTS]  # newest first, in case downloads break off
+    for day, report in wanted:
+        try:
+            daily[day] = parse_reach(download_report(session, quota, report["downloadUrl"]))
+            used.append({"day": day, "id": report["id"], "created_at": report["createTime"]})
+        except Exception as e:
+            error = fail(f"report for {day}: {describe(e)}")["error"]
+            failures += 1
+            if failures == MAX_REPORT_FAILURES:
+                break
+    missing = sorted(day for day, _ in wanted if day not in daily)
+    if not daily:
+        return {"status": "unavailable", "error": error, "job": job, "missing_days": missing}
+    days = sorted(daily)
+    result = {"status": "ok", "job": job, "ctr_unit": CTR_UNIT, "reports": used, "missing_days": missing,
+              "last_7_days": reach_window(daily, days[-7:]), "all_available": reach_window(daily, days)}
+    if thumbnails_changed:
+        result["since_thumbnail_change"] = reach_window(
+            daily, [d for d in days if d >= thumbnails_changed.isoformat()])
+    return result
+
+
+def pooled_ctr(videos, ids):
+    """Impression-weighted CTR over the ids, in the report's own unit; None without impressions."""
+    rows = [videos[v] for v in ids if v in videos]
     impressions = sum(r["impressions"] for r in rows)
-    return sum(r["impressions"] * r["ctr"] for r in rows) / impressions if impressions else None
+    if not impressions:
+        return None
+    return {"ctr": sum(r["impressions"] * r["ctr"] for r in rows) / impressions,
+            "impressions": impressions, "videos": len(rows)}
 
 
 # --- one channel, end to end ------------------------------------------------
@@ -291,11 +485,12 @@ def gather_channel(spec, *, quota, previous, seen, carried, now, as_of, errors):
         errors.append({"source": f"{source}:{part}", "error": message})
         return {"status": "unavailable", "error": message}
 
-    yt = creds = fetched_ids = None
+    yt = creds = own = fetched_ids = None
     try:
         creds = get_credentials(spec["token"])
         yt = build_service("youtube", "v3", creds)
-        record.update(fetch_channel(yt, quota, spec["channel_id"], now))
+        own = fetch_own_channel(yt, quota, spec["channel_id"])
+        record.update(fetch_channel(yt, quota, own, now))
         add_deltas(record, previous(spec["channel_id"]),
                    as_of - dt.timedelta(days=RECENT_UPLOAD_DAYS))
     except Exception as e:
@@ -319,11 +514,22 @@ def gather_channel(spec, *, quota, previous, seen, carried, now, as_of, errors):
     comments["new"] = carried + [c for c in new if c["comment_id"] not in known]
     record["comments"] = comments
 
-    if creds is None:
+    if "videos" not in record:  # the queries need the video ids
         record["analytics"] = {"status": "unavailable", "error": record["error"]}
     else:
         try:
-            record["analytics"] = fetch_analytics(creds, as_of.date() - dt.timedelta(days=1))
+            record["analytics"] = fetch_analytics(
+                creds, quota, record["videos"], as_of.date() - dt.timedelta(days=1),
+                lambda e: fail("analytics", e))
         except Exception as e:
             record["analytics"] = fail("analytics", e)
+
+    if own is None:  # never create a report job on an unverified channel
+        record["reporting"] = {"status": "unavailable", "error": record["error"]}
+    else:
+        try:
+            record["reporting"] = fetch_reporting(creds, quota, lambda e: fail("reporting", e),
+                                                  spec.get("thumbnails_changed"))
+        except Exception as e:
+            record["reporting"] = fail("reporting", e)
     return record, yt, fetched_ids

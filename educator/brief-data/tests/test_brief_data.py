@@ -450,24 +450,298 @@ class CommentTests(unittest.TestCase):
                          [("t", False, "v1"), ("r1", True, "v1"), ("r2", True, "v1")])
 
 
+SCOPED = SimpleNamespace(scopes=["https://www.googleapis.com/auth/yt-analytics.readonly"])
+ENABLE_URL = "https://console.developers.google.com/apis/api/youtubereporting.googleapis.com/overview?project=288639268373"
+
+
+class FakeAnalytics:
+    """reports().query() answering from handler(kwargs) -> rows."""
+
+    def __init__(self, handler):
+        self.handler, self.calls = handler, []
+
+    def reports(self):
+        return self
+
+    def query(self, **kwargs):
+        def execute(num_retries=0):
+            self.calls.append(kwargs)
+            return {"columnHeaders": [{"name": n} for n in ("video", *kwargs["metrics"].split(","))],
+                    "rows": self.handler(kwargs)}
+        return SimpleNamespace(execute=execute)
+
+
+class DisabledError(Exception):
+    """Like googleapiclient's HttpError: long text, JSON body in .content."""
+    content = json.dumps({"error": {"code": 403, "details": [
+        {"reason": "SERVICE_DISABLED", "metadata": {"activationUrl": ENABLE_URL}}]}}).replace("=", "\\u003d").encode()
+
+    def __str__(self):
+        return "<HttpError 403 " + "x" * 400
+
+
+class FakeReporting:
+    """The Reporting API and its downloads. Every list has two pages; `calls` names each request."""
+
+    def __init__(self, types=("other_a1", "channel_reach_basic_a1"), jobs=(), reports=(), error=None):
+        self.types = [t if isinstance(t, dict) else {"id": t} for t in types]
+        self.job_list, self.report_list, self.error = list(jobs), list(reports), error
+        self.calls, self.downloads = [], []
+
+    def _list(self, name, key, items):
+        def make(pageToken=None, **kwargs):
+            def execute(num_retries=0):
+                self.calls.append(name)
+                if self.error:
+                    raise self.error
+                return {key: items[1:]} if pageToken else {key: items[:1], "nextPageToken": "2"}
+            return SimpleNamespace(execute=execute)
+        return make
+
+    def reportTypes(self):
+        return SimpleNamespace(list=self._list("types", "reportTypes", self.types))
+
+    def jobs(self):
+        def create(body):
+            def execute(num_retries=0):
+                self.calls.append("create")
+                self.job_list.append({"id": f"job{len(self.job_list)}", "createTime": "2026-12-30T10:00:00Z", **body})
+                return self.job_list[-1]
+            return SimpleNamespace(execute=execute)
+        # No delete(): calling it would fail the test.
+        return SimpleNamespace(
+            list=self._list("jobs", "jobs", self.job_list), create=create,
+            reports=lambda: SimpleNamespace(list=self._list("reports", "reports", self.report_list)))
+
+    def get(self, url, timeout, allow_redirects):
+        self.downloads.append(url)
+        body = next(r["body"] for r in self.report_list if r["downloadUrl"] == url)
+        return SimpleNamespace(status_code=200 if body is not None else 500, content=(body or "").encode())
+
+
+REACH_JOB = {"id": "j", "reportTypeId": "channel_reach_basic_a1", "createTime": "2026-12-30T10:00:00Z"}
+
+
+def reach_report(day, rows, created="2027-01-20T00:00:00Z", url=None):
+    """A report for one Pacific day; rows are (video, impressions, ctr), or None for a failing download."""
+    header = "date,channel_id,video_id,video_thumbnail_impressions,video_thumbnail_impressions_ctr\n"
+    body = None if rows is None else header + "".join(
+        f"{day.replace('-', '')},ch,{v},{n},{ctr}\n" for v, n, ctr in rows)
+    rid = f"{day}/{created}"
+    return {"id": rid, "startTime": f"{day}T08:00:00Z", "createTime": created, "body": body,
+            "downloadUrl": url or f"https://youtubereporting.googleapis.com/v1/media/{rid}?alt=media"}
+
+
 class AnalyticsTests(unittest.TestCase):
+    VIDEOS = {"a": {"published_at": "2026-11-05T02:00:00Z"}, "b": {"published_at": "2026-12-01T00:00:00Z"}}
+
+    def fetch(self, handler, videos=None):
+        api, quota, errors = FakeAnalytics(handler), youtube.Quota(), []
+
+        def fail(e):
+            errors.append(str(e))
+            return {"status": "unavailable", "error": str(e)}
+        with mock.patch.object(youtube, "build_service", return_value=api):
+            result = youtube.fetch_analytics(SCOPED, quota, videos or self.VIDEOS, YESTERDAY, fail)
+        return result, api, quota, errors
+
     def test_no_api_call_without_analytics_scope(self):
         base = "https://www.googleapis.com/auth/"
         creds = SimpleNamespace(scopes=[base + s for s in ("youtube", "youtube.upload", "youtube.readonly")])
         with mock.patch.object(youtube, "build_service") as build:
-            self.assertEqual(youtube.fetch_analytics(creds, YESTERDAY)["status"], "unavailable")
+            self.assertEqual(youtube.fetch_analytics(creds, youtube.Quota(), self.VIDEOS, YESTERDAY,
+                                                     self.fail)["status"], "unavailable")
+            self.assertEqual(youtube.fetch_reporting(creds, youtube.Quota(), self.fail)["status"], "unavailable")
             build.assert_not_called()
 
-    def test_scope_enables_the_call(self):
-        creds = SimpleNamespace(scopes=["https://www.googleapis.com/auth/yt-analytics.readonly"])
-        with mock.patch.object(youtube, "build_service") as build:
-            build.return_value.reports().query().execute.return_value = {
-                "columnHeaders": [{"name": n} for n in ("video", "views", youtube.IMPRESSIONS, youtube.CTR)],
-                "rows": [["a", 5, 100, 4.0], ["b", 5, 300, 8.0]]}
-            result = youtube.fetch_analytics(creds, YESTERDAY)
-        self.assertEqual(result["videos"]["a"], {"impressions": 100, "ctr": 4.0})
-        self.assertEqual(youtube.pooled_ctr(result, ["a", "b", "missing"]), 7.0)
-        self.assertIsNone(youtube.pooled_ctr(result, ["missing"]))
+    def test_two_windows_with_supported_metrics_only(self):
+        result, api, quota, errors = self.fetch(lambda k: [["a", 10, 20, 45.5]])
+        self.assertEqual([(c["startDate"], c["endDate"]) for c in api.calls],
+                         [("2026-12-23", "2026-12-29"), ("2026-11-04", "2026-12-29")])
+        self.assertEqual({c["metrics"] for c in api.calls}, {"views,estimatedMinutesWatched,averageViewPercentage"})
+        for window in ("last_7_days", "since_upload"):  # b has no row, so it is absent
+            self.assertEqual(result[window]["videos"], {"a": {
+                "views": 10, "estimated_minutes_watched": 20, "average_view_percentage": 45.5}})
+        self.assertEqual(quota.report(), {"calls": {"youtubeAnalytics.reports.query": 2}, "estimated_units": 0})
+        self.assertEqual(errors, [])
+
+    def test_either_window_may_fail_alone(self):
+        for start, failed, good in (("2026-12-23", "last_7_days", "since_upload"),
+                                    ("2026-11-04", "since_upload", "last_7_days")):
+            def handler(kwargs):
+                if kwargs["startDate"] == start:
+                    raise RuntimeError("boom")
+                return [["a", 10, 20, 45.5]]
+            with self.subTest(failed=failed):
+                result, _, _, errors = self.fetch(handler)
+                self.assertEqual((result["status"], result[failed]["status"], result[good]["status"]),
+                                 ("ok", "unavailable", "ok"))
+                self.assertEqual(errors, ["boom"])
+                self.assertIn("unavailable", brief_data.render_analytics(result))
+
+    def test_more_than_200_videos_are_split(self):
+        videos = {f"v{i}": {"published_at": "2026-12-01T00:00:00Z"} for i in range(450)}
+        result, api, _, _ = self.fetch(
+            lambda k: [[v, 1, 1, 50] for v in k["filters"][len("video=="):].split(",")], videos)
+        self.assertEqual([len(c["filters"].split(",")) for c in api.calls], [200, 200, 50] * 2)
+        self.assertEqual(set(result["since_upload"]["videos"]), set(videos))
+
+    def test_view_percentage_is_weighted_by_views_with_a_plain_median(self):
+        rows = {v: {"views": n, "average_view_percentage": p}
+                for v, n, p in (("a", 90, 10), ("b", 5, 50), ("c", 5, 90), ("d", 0, 0))}
+        self.assertEqual(youtube.pooled_view_percentage(rows, ["a", "b", "c", "d", "missing"]),
+                         {"weighted": 16, "median": 50, "views": 100, "videos": 3})
+        self.assertIsNone(youtube.pooled_view_percentage(rows, ["d", "missing"]))
+
+
+class ReportingTests(unittest.TestCase):
+    def fetch(self, api, changed=None):
+        self.errors, self.quota = [], youtube.Quota()
+
+        def fail(e):
+            self.errors.append(e if isinstance(e, str) else youtube.describe(e))
+            return {"status": "unavailable", "error": self.errors[-1]}
+        with mock.patch.object(youtube, "build_service", return_value=api), \
+                mock.patch.object(youtube, "authorized_session", return_value=api):
+            return youtube.fetch_reporting(SCOPED, self.quota, fail, changed)
+
+    def test_job_is_created_once_and_pending_is_not_an_error(self):
+        api = FakeReporting()
+        first, second = self.fetch(api), self.fetch(api)
+        self.assertEqual(api.calls.count("create"), 1)
+        for result, created in ((first, True), (second, False)):
+            self.assertEqual((result["status"], result["note"]), ("pending", "job created 2026-12-30"))
+            self.assertEqual(result["job"], {"id": "job0", "report_type": "channel_reach_basic_a1",
+                                             "created_at": "2026-12-30T10:00:00Z", "created_this_run": created})
+        self.assertEqual(self.errors, [])
+        self.assertEqual(brief_data.render_reporting(second),
+                         "- Impressions and CTR: pending (job created 2026-12-30)")
+
+    def test_existing_job_on_the_second_page_is_reused(self):
+        api = FakeReporting(jobs=[{"id": "x", "reportTypeId": "other_a1"}, REACH_JOB])
+        self.assertEqual(self.fetch(api)["job"]["id"], "j")
+        self.assertNotIn("create", api.calls)
+
+    def test_report_type_fallback(self):
+        old = {"id": "channel_reach_basic_a1", "deprecateTime": "2026-01-01T00:00:00Z"}
+        for types, expected in (((old, "channel_reach_combined_a1"), "channel_reach_combined_a1"),
+                                ((old, "channel_reach_basic_a2"), "channel_reach_basic_a2")):
+            self.assertEqual(self.fetch(FakeReporting(types=types))["job"]["report_type"], expected)
+        api = FakeReporting(types=(old, "channel_basic_a2"))
+        self.assertEqual(self.fetch(api)["status"], "unavailable")
+        self.assertNotIn("create", api.calls)
+
+    def test_aggregation_windows_and_backfill(self):
+        reports = [reach_report(f"2026-12-{d}", [("a", 100, 0.02)]) for d in range(22, 30)]
+        reports += [reach_report("2026-12-30", [("a", 999, 0.9)], created="2027-01-01T00:00:00Z"),
+                    reach_report("2026-12-30", [("a", 300, 0.06), ("b", 10, 0.5), ("c", 0, "")],
+                                 created="2027-01-01T00:00:00.5Z"),
+                    reach_report("2026-12-30", [("a", 888, 0.8)], created="2026-12-31T00:00:00Z")]
+        api = FakeReporting(jobs=[REACH_JOB], reports=reports)
+        result = self.fetch(api, dt.date(2026, 12, 30))
+        self.assertEqual(self.errors, [])
+        self.assertEqual(len(api.downloads), 9)  # one per day, both pages, no superseded report
+        week, everything, since = (result[k] for k in ("last_7_days", "all_available", "since_thumbnail_change"))
+        self.assertEqual((week["start"], week["end"], len(week["days"])), ("2026-12-24", "2026-12-30", 7))
+        self.assertEqual(week["videos"]["a"]["impressions"], 900)
+        self.assertAlmostEqual(week["videos"]["a"]["ctr"], (600 * 0.02 + 300 * 0.06) / 900)
+        self.assertEqual((everything["start"], everything["videos"]["a"]["impressions"]), ("2026-12-22", 1100))
+        self.assertEqual((since["days"], set(since["videos"])), (["2026-12-30"], {"a", "b"}))
+        self.assertEqual(result["reports"][0]["id"], "2026-12-30/2027-01-01T00:00:00.5Z")
+        self.assertIn("1,110", brief_data.render_reporting(result))
+        self.assertEqual(self.quota.report()["estimated_units"], 0)
+
+    def test_combined_report_rows_add_up_per_video(self):
+        api = FakeReporting(jobs=[REACH_JOB], reports=[reach_report("2026-12-30", [("a", 100, 4), ("a", 300, 8)])])
+        self.assertEqual(self.fetch(api)["all_available"]["videos"], {"a": {"impressions": 400, "ctr": 7}})
+
+    def test_failed_download_loses_only_its_day(self):
+        api = FakeReporting(jobs=[REACH_JOB], reports=[
+            reach_report("2026-12-29", [("a", 1, 1)]), reach_report("2026-12-30", None)])
+        result = self.fetch(api)
+        self.assertEqual((result["status"], result["missing_days"]), ("ok", ["2026-12-30"]))
+        self.assertEqual(len(self.errors), 1)
+
+    def test_downloads_stop_after_repeated_failures(self):
+        api = FakeReporting(jobs=[REACH_JOB], reports=[reach_report(f"2026-12-{d}", None) for d in range(10, 20)])
+        result = self.fetch(api)
+        self.assertEqual((result["status"], result["job"]["id"], len(result["missing_days"])), ("unavailable", "j", 10))
+        self.assertEqual(len(api.downloads), 3)
+
+    def test_only_google_https_urls_are_downloaded(self):
+        for url in ("http://youtubereporting.googleapis.com/x", "https://evil.com/x", "https://evilgoogle.com/x",
+                    "https://google.com.evil.com/x", "https://google.com@evil.com/x"):
+            with self.subTest(url=url):
+                api = FakeReporting(jobs=[REACH_JOB], reports=[reach_report("2026-12-30", [("a", 1, 1)], url=url)])
+                self.assertEqual(self.fetch(api)["status"], "unavailable")
+                self.assertEqual(api.downloads, [])
+
+    def test_disabled_api_gives_the_whole_enable_url(self):
+        result = self.fetch(FakeReporting(error=DisabledError()))
+        self.assertEqual((result["status"], result["enable_url"]), ("unavailable", ENABLE_URL))
+        self.assertTrue(result["error"].endswith(ENABLE_URL))
+        self.assertEqual(self.errors, [result["error"]])
+        # The same URL when it is only in the message text.
+        text = RuntimeError(f"{'x' * 400} Enable it by visiting {ENABLE_URL} then retry.")
+        self.assertEqual(youtube.activation_url(text), ENABLE_URL)
+        self.assertIsNone(youtube.activation_url(RuntimeError("quotaExceeded")))
+
+
+class ExperimentTests(unittest.TestCase):
+    """PLAN and LOG with made-up channel data."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name, text in (("PLAN_PATH", PLAN), ("LOG_PATH", LOG)):
+            path = Path(tmp.name, name)
+            path.write_text(text)
+            patch = mock.patch.object(brief_data, name, str(path))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def gather(reporting, analytics):
+        return brief_data.gather_experiment(
+            [{"channel_id": EN, "reporting": reporting, "analytics": analytics}], [])
+
+    @staticmethod
+    def analytics(start, end):
+        return {"status": "ok", "last_7_days": {"status": "ok", "start": start, "end": end, "videos": {
+            v: {"views": n, "average_view_percentage": p}
+            for v, n, p in (("aaaaaaaaaaa", 30, 40), ("-MT_02WERfM", 10, 80), ("ccccccccccc", 5, 30))}},
+            "since_upload": {"status": "unavailable", "error": "boom"}}
+
+    def test_view_percentage_stands_in_while_reports_are_pending(self):
+        result = self.gather({"status": "pending", "note": "job created 2026-12-30"},
+                             self.analytics("2026-12-28", "2027-01-03"))
+        self.assertEqual((result["measure"], result["ctr"]["status"]), ("average_view_percentage", "pending"))
+        found = result["average_view_percentage"]
+        self.assertEqual(found["treated"], {"weighted": 50, "median": 60, "views": 40, "videos": 2})
+        self.assertEqual(found["period"], "partly before the thumbnail change")
+        text = "\n".join(brief_data.render_experiment(result))
+        self.assertIn("CTR: pending (job created 2026-12-30)", text)
+        self.assertIn("treated 50.0 (median 60.0, 2 videos), control 30.0", text)
+
+    def test_ctr_prefers_days_since_the_change(self):
+        def window(start, end, *videos):
+            return {"start": start, "end": end, "videos": {v: {"impressions": 100, "ctr": c} for v, c in videos}}
+        both = (("aaaaaaaaaaa", 5), ("ccccccccccc", 4))
+        old = window("2026-12-01", "2027-01-02", *both)
+        failed = {"status": "unavailable", "error": "down"}
+        for since, name, period in (
+                (window("2026-12-30", "2027-01-02", *both), "since_thumbnail_change", "since the thumbnail change"),
+                (window("2026-12-30", "2027-01-02", both[0]), "all_available", "partly before the thumbnail change")):
+            result = self.gather({"status": "ok", "since_thumbnail_change": since, "all_available": old}, failed)
+            self.assertEqual((result["measure"], result["ctr"]["window"], result["ctr"]["period"]), ("ctr", name, period))
+            self.assertEqual(result["ctr"]["treated"]["ctr"], 5)
+            self.assertEqual(result["average_view_percentage"], failed)  # independent of CTR
+            self.assertIn("CTR: treated 5 (100 impressions)", "\n".join(brief_data.render_experiment(result)))
+
+    def test_no_measure_without_data(self):
+        result = brief_data.gather_experiment([], [])
+        self.assertIsNone(result["measure"])
+        self.assertEqual(result["ctr"]["error"], "no YouTube data")
 
 
 class RunTests(unittest.TestCase):
@@ -483,18 +757,26 @@ class RunTests(unittest.TestCase):
         self.videos = [video("v1", 100, ago(days=3)), video("v2", 40, ago(days=40))]
         self.threads = [thread("c1", ago(days=1)), thread("c0", ago(days=20))]
         self.es_error = None
-        creds = SimpleNamespace(scopes=["https://www.googleapis.com/auth/youtube"])
+        self.scopes = ["https://www.googleapis.com/auth/youtube"]
+        self.en_id = EN
+        self.analytics = FakeAnalytics(lambda kwargs: [["v1", 10, 20, 45.5]])
+        self.reporting = {EN: FakeReporting(), ES: FakeReporting()}
+        # pytrends may really be installed; tests must not reach Google Trends.
+        patch = mock.patch.dict(sys.modules, {"pytrends": None, "pytrends.request": None})
+        patch.start()
+        self.addCleanup(patch.stop)
 
         def get_credentials(path):
             if self.es_error and path.endswith("token_es.json"):
                 raise self.es_error
-            creds.channel = ES if path.endswith("token_es.json") else EN
-            return creds
+            return SimpleNamespace(scopes=self.scopes, channel=ES if path.endswith("token_es.json") else EN)
 
         def build_service(name, version, creds):
-            self.assertEqual(name, "youtube")  # never youtubeAnalytics
+            if name != "youtube":
+                self.assertIn("yt-analytics.readonly", " ".join(creds.scopes))
+                return self.analytics if name == "youtubeAnalytics" else self.reporting[creds.channel]
             if creds.channel == EN:
-                return FakeYouTube(channel_handler(EN, self.videos, self.threads))
+                return FakeYouTube(channel_handler(self.en_id, self.videos, self.threads))
             return FakeYouTube(channel_handler(ES, [], []))
 
         for target, name, value in (
@@ -538,6 +820,34 @@ class RunTests(unittest.TestCase):
         self.assertEqual(en["analytics"]["status"], "unavailable")
         self.assertEqual(report["thumbnail_experiment"]["ctr"]["status"], "unavailable")
         self.assertEqual(report["errors"], [])
+
+    def test_analytics_and_pending_reports_in_a_full_run(self):
+        self.scopes = SCOPED.scopes
+        report = self.run_main("--skip-hype")
+        en, es = report["youtube"]["channels"]
+        self.assertEqual(en["analytics"]["last_7_days"]["videos"]["v1"]["views"], 10)
+        self.assertEqual(es["analytics"]["last_7_days"]["videos"], {})
+        self.assertEqual((en["reporting"]["status"], es["reporting"]["status"]), ("pending", "pending"))
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["quota"]["calls"]["youtubereporting.jobs.create"], 2)
+        text = (self.out / f"{TODAY}.md").read_text()
+        self.assertIn("10 views, 20 min, 45.5% viewed", text)
+        self.assertIn("Impressions and CTR: pending (job created 2026-12-30)", text)
+
+    def test_disabled_reporting_api_leaves_analytics_alone(self):
+        self.scopes = SCOPED.scopes
+        self.reporting[EN].error = DisabledError()
+        report = self.run_main("--skip-hype")
+        en = report["youtube"]["channels"][0]
+        self.assertEqual((en["analytics"]["status"], en["reporting"]["status"]), ("ok", "unavailable"))
+        self.assertEqual([e["source"] for e in report["errors"]], ["youtube:Built From Zero Labs:reporting"])
+        self.assertIn(ENABLE_URL, (self.out / f"{TODAY}.md").read_text())
+
+    def test_no_job_is_created_on_an_unexpected_channel(self):
+        self.scopes, self.en_id = SCOPED.scopes, "someone-else"
+        en = self.run_main("--skip-hype")["youtube"]["channels"][0]
+        self.assertEqual((en["status"], en["reporting"]["status"]), ("unavailable", "unavailable"))
+        self.assertEqual(self.reporting[EN].calls, [])
 
     def test_deltas_use_latest_earlier_file(self):
         old = {"views": 1, "likes": 1, "comments": 1}

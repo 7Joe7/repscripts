@@ -23,7 +23,8 @@ PLAN_PATH = "/workspace/thumbnail_samples/PLAN.md"
 LOG_PATH = "/workspace/thumbnail_samples/EXPERIMENT_LOG.md"
 CHANNELS = [
     {"name": "Built From Zero Labs", "channel_id": "UCUXWgseUFjJD3auuf9TGrIw",
-     "token": "/workspace/youtube_auth/token.json"},
+     "token": "/workspace/youtube_auth/token.json",
+     "thumbnails_changed": dt.date(2026, 12, 30)},  # the thumbnail experiment
     {"name": "Hecho Desde Cero Labs", "channel_id": "UCG5WkoLUH0ev1TVOPsoJJaQ",
      "token": "/workspace/youtube_auth/token_es.json"},
 ]
@@ -172,6 +173,25 @@ def gather_hype(args, events, *, report_date, now, as_of, yt, quota, errors):
         quota=quota, max_youtube=args.max_youtube_topics, errors=errors)}
 
 
+def compare_groups(section, windows, pool, groups):
+    """Treated against control in the first of the windows that has data for both."""
+    if not section:
+        return {"status": "unavailable", "error": "no YouTube data"}
+    if section["status"] != "ok":
+        return {k: section[k] for k in ("status", "error", "note") if k in section}
+    changed = CHANNELS[0]["thumbnails_changed"].isoformat()
+    for name in windows:
+        window = section.get(name, {})
+        values = {g: pool(window.get("videos", {}), groups[g]["ids"]) for g in ("treated", "control")}
+        if all(values.values()):
+            period = ("before the thumbnail change" if window["end"] < changed
+                      else "partly before the thumbnail change" if window["start"] < changed
+                      else "since the thumbnail change")
+            return {"status": "ok", "window": name, "period": period,
+                    "start": window["start"], "end": window["end"], **values}
+    return {"status": "unavailable", "error": "no period has data for both groups"}
+
+
 def gather_experiment(channels, errors):
     source = "thumbnail_experiment"
     plan = read_text(Path(PLAN_PATH), source, errors)
@@ -180,14 +200,15 @@ def gather_experiment(channels, errors):
     if plan is None and log is None:
         return {"status": "unavailable", "error": "no plan or log could be read"}
     result = notes.parse_experiment(plan, log)
-    result["ctr"] = {"status": "unavailable", "error": "analytics unavailable"}
     # The experiment runs on the English channel only.
-    analytics = channel_in({"youtube": {"channels": channels}}, CHANNELS[0]["channel_id"])
-    analytics = (analytics or {}).get("analytics", {})
-    if analytics.get("status") == "ok":
-        result["ctr"] = {"status": "ok", "start": analytics["start"], "end": analytics["end"],
-                         **{g: youtube.pooled_ctr(analytics, result[g]["ids"])
-                            for g in ("treated", "control")}}
+    channel = channel_in({"youtube": {"channels": channels}}, CHANNELS[0]["channel_id"]) or {}
+    result["ctr"] = compare_groups(channel.get("reporting"), ("since_thumbnail_change", "all_available"),
+                                   youtube.pooled_ctr, result)
+    result["average_view_percentage"] = compare_groups(
+        channel.get("analytics"), ("last_7_days", "since_upload"), youtube.pooled_view_percentage, result)
+    result["measure"] = next((m for m in ("ctr", "average_view_percentage")
+                              if result[m]["status"] == "ok"), None)
+    result["note"] = "treated includes videos whose new thumbnail was skipped or is still pending"
     return result
 
 
@@ -255,7 +276,38 @@ def one_line(text, limit=MD_COMMENT_CHARS):
 
 
 def unavailable(section):
-    return f"{section['status']}" + (f" ({section['error']})" if section.get("error") else "")
+    reason = section.get("error") or section.get("note")
+    return section["status"] + (f" ({reason})" if reason else "")
+
+
+def render_analytics(section):
+    if section["status"] != "ok":
+        return f"- Analytics: {unavailable(section)}"
+    parts = []
+    for name, label in (("last_7_days", "last 7 days"), ("since_upload", "since upload")):
+        window = section[name]
+        if window["status"] != "ok":
+            parts.append(f"{label} {window['status']}")
+            continue
+        rows = window["videos"].values()
+        pooled = youtube.pooled_view_percentage(window["videos"], window["videos"])
+        parts.append(f"{label} (to {window['end']}) {pooled['views']:,} views, "
+                     f"{sum(r['estimated_minutes_watched'] for r in rows):,} min, "
+                     f"{pooled['weighted']:.1f}% viewed" if pooled else f"{label} no data")
+    return "- Analytics: " + "; ".join(parts)
+
+
+def render_reporting(section):
+    if section["status"] != "ok":
+        return f"- Impressions and CTR: {unavailable(section)}"
+    parts = []
+    for name in ("last_7_days", "all_available"):
+        window = section[name]
+        pooled = youtube.pooled_ctr(window["videos"], window["videos"])
+        parts.append(f"{len(window['days'])} days {window['start']} to {window['end']}: "
+                     + (f"{pooled['impressions']:,}, CTR {pooled['ctr']:.4g}" if pooled else "none"))
+    missing = f"; {len(section['missing_days'])} days missing" if section["missing_days"] else ""
+    return "- Impressions and CTR (CTR unit as in YouTube's report): " + "; ".join(parts) + missing
 
 
 def render_youtube(section):
@@ -284,8 +336,7 @@ def render_youtube(section):
             lines += [f"  - {v['title']} (`{v['video_id']}`): "
                       + " / ".join(with_delta(v[k], v["deltas"][k]) for k in youtube.STATS)
                       for v in c["recent_uploads"]]
-        lines.append(f"- Impressions and CTR: {c['analytics']['status']}"
-                     + (", per video in the JSON" if c["analytics"]["status"] == "ok" else ""))
+        lines += [render_analytics(c["analytics"]), render_reporting(c["reporting"])]
         comments = c["comments"]
         lines.append(f"- New comments: {len(comments['new'])}"
                      + ("" if comments["status"] == "ok" else f"; {unavailable(comments)}"))
@@ -316,9 +367,15 @@ def render_experiment(section):
         skipped = ", ".join(f"`{s['video_id']}`" for s in section["thumbnails_skipped"]) or "none"
         lines.append(f"- Set {len(section['thumbnails_set'])}; skipped: {skipped}; "
                      f"pending {len(section['thumbnails_pending'])}")
-    ctr = section["ctr"]
-    lines.append(f"- CTR: treated {num(ctr['treated'])}, control {num(ctr['control'])} "
-                 f"({ctr['start']} to {ctr['end']})" if ctr["status"] == "ok" else f"- CTR: {unavailable(ctr)}")
+    for key, label, show in (
+            ("ctr", "CTR", lambda g: f"{g['ctr']:.4g} ({g['impressions']:,} impressions)"),
+            ("average_view_percentage", "Average % viewed",
+             lambda g: f"{g['weighted']:.1f} (median {g['median']:.1f}, {g['videos']} videos)")):
+        found = section[key]
+        lines.append(f"- {label}: treated {show(found['treated'])}, control {show(found['control'])}; "
+                     f"{found['start']} to {found['end']}, {found['period']}" if found["status"] == "ok"
+                     else f"- {label}: {unavailable(found)}")
+    lines.append(f"- Note: {section['note']}")
     return lines + [f"- Warning: {w}" for w in section["warnings"]]
 
 
