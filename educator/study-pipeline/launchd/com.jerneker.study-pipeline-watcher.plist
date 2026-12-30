@@ -4,8 +4,6 @@
 <dict>
 	<key>Label</key>
 	<string>com.jerneker.study-pipeline-watcher</string>
-	<key>Disabled</key>
-	<true/>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/usr/bin/env</string>
