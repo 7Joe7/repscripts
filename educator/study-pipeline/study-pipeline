@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Entry point for the study-video pipeline. See README.md."""
+
+import importlib
+import sys
+
+COMMANDS = {
+    "review-round": ("pipeline.review_round", "main", "run one script/video review round"),
+    "check-specs": ("pipeline.media", "check_specs_main", "check a video against the charter specs"),
+    "master-audio": ("pipeline.media", "master_audio_main", "loudness-master a file, then check it"),
+    "sync-to-box": ("pipeline.sync_helper", "main", "prepare or verify a Mac -> box sync"),
+    "publish": ("pipeline.publish", "main", "publish a video to YouTube (box only)"),
+    "state": ("pipeline.state", "main", "daily quotas and project statuses"),
+}
+
+
+def main() -> int:
+    name = sys.argv[1] if len(sys.argv) > 1 else "--help"
+    if name in COMMANDS:
+        module, func, _ = COMMANDS[name]
+        return getattr(importlib.import_module(module), func)(sys.argv[2:])
+    wants_help = name in ("-h", "--help")
+    lines = ["usage: study-pipeline <command> [options]   (<command> --help for details)", ""]
+    lines += [f"  {cmd:<14}{text}" for cmd, (_, _, text) in COMMANDS.items()]
+    if not wants_help:
+        lines.insert(0, f"unknown command: {name}")
+    print("\n".join(lines), file=sys.stdout if wants_help else sys.stderr)
+    return 0 if wants_help else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
