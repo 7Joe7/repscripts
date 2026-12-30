@@ -16,3 +16,6 @@ state.json
 job_ideas.json
 queue.json
 .env
+
+# Najáda check temporary files
+*.najada-tmp

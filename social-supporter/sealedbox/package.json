@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Only here so that `node --test social-supporter/sealedbox/` runs the tests: Node 22+ treats a directory argument as a module and resolves it through \"main\".",
+  "main": "najada-check.test.mjs"
+}

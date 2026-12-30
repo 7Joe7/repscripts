@@ -7,3 +7,4 @@ Small deterministic scripts for recurring routines. No state or secrets live her
 - `social-supporter/social/` — Facebook/Instagram engagement snapshot.
 - `social-supporter/reminders/` — morning reminder rotation and job-idea review.
 - `educator/study-pipeline/` — study-video production commands and the free production watcher.
+- `social-supporter/sealedbox/` — Najáda supplier stock/price check for the sealedbox shop ([README](social-supporter/sealedbox/README.md)).
