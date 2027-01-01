@@ -1,0 +1,4 @@
+Package {
+    name: "btk"
+    entry: "btk.demo.main"
+}

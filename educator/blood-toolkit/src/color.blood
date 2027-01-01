@@ -1,0 +1,33 @@
+namespace btk
+
+// Colours are sRGB triples in 0..255; blending happens in that space, as in most video tools.
+@derive(Copy)
+pub struct Rgb { r: f64, g: f64, b: f64 }
+@derive(Copy)
+pub struct Rgba { rgb: Rgb, a: f64 }
+
+pub fn rgb(hex: u64) -> Rgb {
+    Rgb { r: ((hex >> 16) & 255).to_f64(), g: ((hex >> 8) & 255).to_f64(), b: (hex & 255).to_f64() }
+}
+pub fn rgba(hex: u64, a: f64) -> Rgba { Rgba { rgb: rgb(hex), a } }
+
+pub fn Rgb.mix(c: Rgb, to: Rgb, t: f64) -> Rgb {
+    Rgb { r: c.r + (to.r - c.r) * t, g: c.g + (to.g - c.g) * t, b: c.b + (to.b - c.b) * t }
+}
+pub fn Rgba.mix(c: Rgba, to: Rgba, t: f64) -> Rgba { Rgba { rgb: c.rgb.mix(to.rgb, t), a: c.a + (to.a - c.a) * t } }
+pub fn Rgb.lighten(c: Rgb, t: f64) -> Rgb { c.mix(WHITE, t) }
+pub fn Rgb.darken(c: Rgb, t: f64) -> Rgb { c.mix(BLACK, t) }
+
+// Dark-mode palette.
+pub const BLACK: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+pub const WHITE: Rgb = Rgb { r: 255.0, g: 255.0, b: 255.0 }
+pub const BG: Rgb = Rgb { r: 11.0, g: 15.0, b: 25.0 } // #0B0F19
+pub const SURFACE: Rgb = Rgb { r: 21.0, g: 28.0, b: 44.0 } // #151C2C
+pub const BORDER: Rgb = Rgb { r: 38.0, g: 50.0, b: 72.0 } // #263248
+pub const TEXT: Rgb = Rgb { r: 241.0, g: 245.0, b: 249.0 } // #F1F5F9
+pub const MUTED: Rgb = Rgb { r: 148.0, g: 163.0, b: 184.0 } // #94A3B8
+pub const CYAN: Rgb = Rgb { r: 56.0, g: 189.0, b: 248.0 } // #38BDF8
+pub const AMBER: Rgb = Rgb { r: 245.0, g: 158.0, b: 11.0 } // #F59E0B
+pub const EMERALD: Rgb = Rgb { r: 16.0, g: 185.0, b: 129.0 } // #10B981
+pub const CORAL: Rgb = Rgb { r: 244.0, g: 63.0, b: 94.0 } // #F43F5E
+pub const VIOLET: Rgb = Rgb { r: 167.0, g: 139.0, b: 250.0 } // #A78BFA

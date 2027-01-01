@@ -1,0 +1,363 @@
+namespace btk
+
+// Opaque float canvas. Pixels are RGBX f32 quads in 0..255 (X stays 255), so one pixel is one
+// SIMD vector. Every public drawing call takes *design units*: `scale` device pixels each, which
+// lets a scene written for 1920x1080 render unchanged at 1280x720 or 3840x2160.
+pub struct Canvas {
+    w: u64,
+    h: u64,
+    scale: f64,
+    px: Vec<f32>,
+    out: Vec<u8>,
+    priv noise: Vec<f32>, // dither noise; each row reads it from its own offset
+    priv row_at: Vec<u64>,
+    priv acc: Vec<f32>, // signed-area accumulator, sized to the path being filled
+    priv mask: Vec<f32>, // stroke coverage; all zero between draw calls
+    priv dirty: Box2, // the part of `mask` in use
+}
+
+priv const NOISE: u64 = 16384
+
+pub fn Canvas.new(w: u64, h: u64) -> Canvas {
+    let noise = Vec.with_capacity<f32>(NOISE + w * 4)
+    for i in 0..NOISE + w * 4 { noise.push((0.0005 + 0.999 * rand01(1, i)).to_f32()) }
+    let row_at = Vec.with_capacity<u64>(h)
+    for y in 0..h { row_at.push((rand01(2, y) * NOISE.to_f64()).to_u64()) }
+    Canvas {
+        w, h, scale: 1.0, px: Vec.filled<f32>(w * h * 4, 255.0), out: Vec.filled<u8>(w * h * 4, 255),
+        noise, row_at, acc: [], mask: Vec.filled<f32>(w * h, 0.0), dirty: NO_BOX,
+    }
+}
+
+// Canvas size in design units.
+pub fn Canvas.width(c: Canvas) -> f64 { c.w.to_f64() / c.scale }
+pub fn Canvas.height(c: Canvas) -> f64 { c.h.to_f64() / c.scale }
+
+// Restores a background saved with `c.px.clone()`.
+pub fn Canvas.copy_from(mut c: Canvas, saved: Vec<f32>) { let _n = std.slice.copy_from(mut c.px, saved) }
+
+// Dithers and truncates the float pixels into `out` as RGBA bytes.
+pub fn Canvas.quantise(mut c: Canvas) {
+    let n = c.w * 4
+    for y in 0..c.h {
+        let at = c.row_at[y]
+        let noise = c.noise.view_of()[at..at + n]
+        let src = c.px.view_of()[y * n..y * n + n]
+        quantise_row(mut c.out.items.slice_mut(y * n, y * n + n), src, noise)
+    }
+}
+
+priv fn quantise_row(mut out: [u8], src: [f32], noise: [f32]) {
+    let n = out.len()
+    if src.len() < n || noise.len() < n { return }
+    for i in 0..n { out[i] = (src[i] + noise[i]).clamp(0.0, 255.0).to_u8() }
+}
+
+// ---------------------------------------------------------------- pixels (device coordinates)
+
+priv fn quad_of(col: Rgb, x: f64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([col.r.to_f32(), col.g.to_f32(), col.b.to_f32(), x.to_f32()])
+}
+
+@inline(always)
+priv fn mix_at(mut c: Canvas, i: u64, q: simd<f32, 4>, a: f64) {
+    if a <= 0.0 { return }
+    let p = std.simd.f32x4.load_slice(c.px, i * 4)
+    let d = std.simd.f32x4.mul(std.simd.f32x4.sub(q, p), std.simd.f32x4.splat(a.to_f32()))
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(p, d), mut c.px, i * 4)
+}
+
+@inline(always)
+priv fn add_at(mut c: Canvas, i: u64, q: simd<f32, 4>, a: f64) {
+    if a <= 0.0 { return }
+    let p = std.simd.f32x4.load_slice(c.px, i * 4)
+    std.simd.f32x4.store_slice(std.simd.f32x4.add(p, std.simd.f32x4.mul(q, std.simd.f32x4.splat(a.to_f32()))), mut c.px, i * 4)
+}
+
+// Alpha-blends one device pixel. Out-of-canvas pixels are ignored.
+@inline
+pub fn blend_px(mut c: Canvas, x: u64, y: u64, col: Rgb, a: f64) {
+    if x < c.w && y < c.h { mix_at(mut c, y * c.w + x, quad_of(col, 255.0), a) }
+}
+
+// Adds light to one device pixel. Out-of-canvas pixels are ignored.
+@inline
+pub fn add_px(mut c: Canvas, x: u64, y: u64, col: Rgb, a: f64) {
+    if x < c.w && y < c.h { add_at(mut c, y * c.w + x, quad_of(col, 0.0), a) }
+}
+
+// ---------------------------------------------------------------- culled pixel kernels
+
+// Half-open device pixel range.
+@derive(Copy)
+pub struct Box2 { x0: u64, y0: u64, x1: u64, y1: u64 }
+priv const NO_BOX: Box2 = Box2 { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+priv fn Canvas.clip(c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64) -> Box2 {
+    let w = c.w.to_f64()
+    let h = c.h.to_f64()
+    Box2 {
+        x0: x0.floor().clamp(0.0, w).to_u64(), y0: y0.floor().clamp(0.0, h).to_u64(),
+        x1: x1.ceil().clamp(0.0, w).to_u64(), y1: y1.ceil().clamp(0.0, h).to_u64(),
+    }
+}
+
+// How a kernel's 0..1 result reaches the canvas.
+@derive(Copy, Eq)
+pub enum Blend { Over, Add }
+
+// Calls `f(x, y)` with design-unit pixel centres inside `r` and paints `col` at the alpha it
+// returns. This is the extension point for custom shapes: only `r` is ever visited.
+@inline(always)
+pub fn shade_box(mut c: Canvas, r: Rect, col: Rgb, mode: Blend, f: (f64, f64) -> f64) {
+    let s = c.scale
+    let inv = 1.0 / s
+    let b = c.clip(r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s)
+    let over = mode == Blend.Over
+    let q = quad_of(col, if over { 255.0 } else { 0.0 })
+    for y in b.y0..b.y1 {
+        let fy = (y.to_f64() + 0.5) * inv
+        let row = y * c.w
+        for x in b.x0..b.x1 {
+            let a = f((x.to_f64() + 0.5) * inv, fy)
+            if over { mix_at(mut c, row + x, q, a) } else { add_at(mut c, row + x, q, a) }
+        }
+    }
+}
+
+// Like `shade_box`, but skips the hollow centre: visits `outer` minus `outer` inset by `band`.
+@inline(always)
+pub fn shade_frame(mut c: Canvas, outer: Rect, band: f64, col: Rgb, mode: Blend, f: (f64, f64) -> f64) {
+    // Snap the strips to whole device pixels so no pixel is painted twice.
+    let s = c.scale
+    let x0 = (outer.x * s).floor() / s
+    let y0 = (outer.y * s).floor() / s
+    let x1 = ((outer.x + outer.w) * s).ceil() / s
+    let y1 = ((outer.y + outer.h) * s).ceil() / s
+    let b = ((band * s).ceil() + 1.0) / s
+    if x1 - x0 <= 2.0 * b || y1 - y0 <= 2.0 * b {
+        shade_box(mut c, rect(x0, y0, x1 - x0, y1 - y0), col, mode, f)
+        return
+    }
+    // Edges are nudged onto pixel centres, so float error cannot move them to a neighbour.
+    let e = 0.25 / s
+    for k in 0..4u64 {
+        let r = if k == 0 { rect(x0, y0, x1 - x0, b) }
+            else if k == 1 { rect(x0, y1 - b, x1 - x0, b) }
+            else if k == 2 { rect(x0, y0 + b, b, y1 - y0 - 2.0 * b) }
+            else { rect(x1 - b, y0 + b, b, y1 - y0 - 2.0 * b) }
+        let i = rect((r.x * s).round() / s + e, (r.y * s).round() / s + e, r.w - 2.0 * e, r.h - 2.0 * e)
+        shade_box(mut c, i, col, mode, f)
+    }
+}
+
+// Visits pixels within `r` of segment a-b, row by row, so a long diagonal never scans its whole
+// bounding box. `f(canvas, pixel index, position along a-b in 0..1, distance)`.
+@inline(always)
+priv fn each_near_segment(mut c: Canvas, a: Pt, b: Pt, r: f64, f: (mut Canvas, u64, f64, f64) -> ()) -> Box2 {
+    let s = c.scale
+    let inv = 1.0 / s
+    let p = a.mul(s)
+    let q = b.mul(s)
+    let m = r * s + 1.0
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let inv_len2 = 1.0 / (dx * dx + dy * dy).max(0.000001)
+    let bx = c.clip(p.x.min(q.x) - m, p.y.min(q.y) - m, p.x.max(q.x) + m, p.y.max(q.y) + m)
+    for y in bx.y0..bx.y1 {
+        let py = y.to_f64() + 0.5 - p.y
+        let xa = p.x
+        let xb = q.x
+        if dy.abs() > 0.001 {
+            xa = p.x + ((py - m) / dy).clamp(0.0, 1.0) * dx
+            xb = p.x + ((py + m) / dy).clamp(0.0, 1.0) * dx
+        }
+        let span = c.clip(xa.min(xb) - m, 0.0, xa.max(xb) + m, 1.0)
+        let row = y * c.w
+        for x in span.x0..span.x1 {
+            let px = x.to_f64() + 0.5 - p.x
+            let t = ((px * dx + py * dy) * inv_len2).clamp(0.0, 1.0)
+            let ex = px - t * dx
+            let ey = py - t * dy
+            f(mut c, row + x, t, (ex * ex + ey * ey).sqrt() * inv)
+        }
+    }
+    bx
+}
+
+// Paints `f(position along a-b, distance)` around a segment.
+@inline(always)
+pub fn shade_segment(mut c: Canvas, a: Pt, b: Pt, r: f64, col: Rgb, mode: Blend, f: (f64, f64) -> f64) {
+    let over = mode == Blend.Over
+    let q = quad_of(col, if over { 255.0 } else { 0.0 })
+    let _b = each_near_segment(mut c, a, b, r, { (mut k: Canvas, i: u64, t: f64, d: f64) -> () =>
+        let v = f(t, d)
+        if over { mix_at(mut k, i, q, v) } else { add_at(mut k, i, q, v) }
+    })
+}
+
+// ---------------------------------------------------------------- stroke mask
+
+// Multi-segment strokes take the maximum coverage of their pieces in `mask`, then paint once, so
+// joints neither double-blend nor show seams at partial alpha.
+@inline(always)
+pub fn mask_segment(mut c: Canvas, a: Pt, b: Pt, r: f64, f: (f64, f64) -> f64) {
+    let bx = each_near_segment(mut c, a, b, r, { (mut k: Canvas, i: u64, t: f64, d: f64) -> () =>
+        let v = f(t, d).to_f32()
+        if v > k.mask[i] { k.mask[i] = v }
+    })
+    let d = c.dirty
+    c.dirty = if d.x1 <= d.x0 { bx } else {
+        Box2 { x0: std.num.min(d.x0, bx.x0), y0: std.num.min(d.y0, bx.y0), x1: std.num.max(d.x1, bx.x1), y1: std.num.max(d.y1, bx.y1) }
+    }
+}
+
+// Paints the accumulated mask and clears it.
+pub fn mask_paint(mut c: Canvas, col: Rgb, alpha: f64, mode: Blend) {
+    let over = mode == Blend.Over
+    let q = quad_of(col, if over { 255.0 } else { 0.0 })
+    let d = c.dirty
+    for y in d.y0..d.y1 {
+        for i in y * c.w + d.x0..y * c.w + d.x1 {
+            let m = c.mask[i]
+            if m > 0.0 {
+                c.mask[i] = 0.0
+                if over { mix_at(mut c, i, q, m.to_f64() * alpha) } else { add_at(mut c, i, q, m.to_f64() * alpha) }
+            }
+        }
+    }
+    c.dirty = NO_BOX
+}
+
+// ---------------------------------------------------------------- exact-area path fill
+
+@derive(Copy)
+pub struct Seg { a: Pt, b: Pt }
+
+// Signed-area accumulation of one edge, in box-relative device coordinates. Parts above or below
+// the box add nothing; parts left or right of it are clamped onto its border.
+priv fn edge(mut acc: [f32], stride: u64, w: f64, h: f64, p: Pt, q: Pt) {
+    let down = p.y < q.y
+    let a = if down { p } else { q }
+    let b = if down { q } else { p }
+    if b.y <= 0.0 || a.y >= h || a.y == b.y { return }
+    let dir: f64 = if down { 1.0 } else { -1.0 }
+    let slope = (b.x - a.x) / (b.y - a.y)
+    let top = a.y.max(0.0)
+    let end = b.y.min(h)
+    let x = a.x + slope * (top - a.y)
+    for yi in top.to_u64()..end.ceil().to_u64() {
+        let y = yi.to_f64()
+        let dy = (y + 1.0).min(end) - y.max(top)
+        let next = x + slope * dy
+        let d = dy * dir
+        let l = x.min(next).clamp(0.0, w)
+        let r = x.max(next).clamp(0.0, w)
+        let li = l.to_u64()
+        let ri = r.ceil().to_u64()
+        let row = yi * stride
+        if ri <= li + 1 {
+            let m = 0.5 * (l + r) - l.floor()
+            acc[row + li] = acc[row + li] + (d * (1.0 - m)).to_f32()
+            acc[row + li + 1] = acc[row + li + 1] + (d * m).to_f32()
+        } else {
+            // Coverage gained in each crossed pixel, from the trapezoid's integral.
+            let inv = 1.0 / (r - l)
+            let before: f64 = 0.0
+            for xi in li..ri {
+                let e = xi.to_f64() + 1.0
+                let u = e.min(r)
+                let area = 0.5 * (u - l) * (u - l) * inv + (e - u)
+                let prior = if xi == li { 0.0 } else { 0.5 * (e - 1.0 - l) * (e - 1.0 - l) * inv }
+                let cover = area - prior
+                acc[row + xi] = acc[row + xi] + (d * (cover - before)).to_f32()
+                before = cover
+            }
+            acc[row + ri] = acc[row + ri] + (d * (1.0 - before)).to_f32()
+        }
+        x = next
+    }
+}
+
+// Fills closed contours given in *device* pixels (non-zero winding), clipped to the canvas.
+pub fn fill_path(mut c: Canvas, path: [Seg], col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || path.is_empty() { return }
+    let x0 = path[0].a.x
+    let x1 = x0
+    let y0 = path[0].a.y
+    let y1 = y0
+    for s in path {
+        x0 = x0.min(s.a.x)
+        x1 = x1.max(s.a.x)
+        y0 = y0.min(s.a.y)
+        y1 = y1.max(s.a.y)
+    }
+    let b = c.clip(x0, y0, x1, y1)
+    if b.x1 <= b.x0 || b.y1 <= b.y0 { return }
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    let stride = w + 2
+    let o = pt(b.x0.to_f64(), b.y0.to_f64())
+    c.acc.clear()
+    for _i in 0..stride * h { c.acc.push(0.0) }
+    for s in path { edge(mut c.acc, stride, w.to_f64(), h.to_f64(), s.a.sub(o), s.b.sub(o)) }
+    let q = quad_of(col, 255.0)
+    for y in 0..h {
+        let sum: f32 = 0.0
+        let row = (b.y0 + y) * c.w + b.x0
+        for x in 0..w {
+            sum = sum + c.acc[y * stride + x]
+            let cov = sum.abs().min(1.0)
+            if cov > 0.002 { mix_at(mut c, row + x, q, cov.to_f64() * alpha) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- backgrounds (paint once, then snapshot)
+
+pub fn Canvas.bounds(c: Canvas) -> Rect { rect(0.0, 0.0, c.width(), c.height()) }
+
+pub fn bg_solid(mut c: Canvas, col: Rgb) {
+    let all = c.bounds()
+    shade_box(mut c, all, col, Blend.Over) { _x, _y => 1.0 }
+}
+
+pub fn bg_vertical(mut c: Canvas, top: Rgb, bottom: Rgb) {
+    bg_solid(mut c, top)
+    let all = c.bounds()
+    shade_box(mut c, all, bottom, Blend.Over) { _x, y => y / all.h }
+}
+
+// Soft pool of `col` centred at `p`, fading to nothing at radius `r`.
+pub fn bg_radial(mut c: Canvas, p: Pt, r: f64, col: Rgb, alpha: f64) {
+    shade_box(mut c, rect(p.x - r, p.y - r, 2.0 * r, 2.0 * r), col, Blend.Over) { x, y =>
+        alpha * (1.0 - smoothstep(0.0, 1.0, pt(x, y).dist(p) / r))
+    }
+}
+
+pub fn bg_vignette(mut c: Canvas, strength: f64) {
+    let all = c.bounds()
+    let m = all.center()
+    shade_box(mut c, all, BLACK, Blend.Over) { x, y =>
+        strength * smoothstep(0.55, 1.45, pt((x - m.x) / m.x, (y - m.y) / m.y).len())
+    }
+}
+
+pub fn bg_dot_grid(mut c: Canvas, step: f64, r: f64, col: Rgb, alpha: f64) {
+    let s = c.scale
+    let all = c.bounds()
+    shade_box(mut c, all, col, Blend.Over) { x, y =>
+        // Distance to the nearest dot, offset by half a step so dots never touch the frame edge.
+        let d = pt((x / step).fract() - 0.5, (y / step).fract() - 0.5).mul(step).len()
+        alpha * (0.5 + (r - d) * s).clamp(0.0, 1.0)
+    }
+}
+
+pub fn bg_line_grid(mut c: Canvas, step: f64, width: f64, col: Rgb, alpha: f64) {
+    let s = c.scale
+    let all = c.bounds()
+    shade_box(mut c, all, col, Blend.Over) { x, y =>
+        let d = ((x / step).fract() - 0.5).abs().min(((y / step).fract() - 0.5).abs()) * step
+        alpha * (0.5 + (width * 0.5 - d) * s).clamp(0.0, 1.0)
+    }
+}

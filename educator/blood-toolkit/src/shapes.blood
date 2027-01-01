@@ -1,0 +1,173 @@
+namespace btk
+
+// Anti-aliased coverage of a signed distance `d` (negative inside) at `s` device pixels per unit.
+@inline(always)
+pub fn cover(d: f64, s: f64) -> f64 { (0.5 - d * s).clamp(0.0, 1.0) }
+
+// Signed distance from (x, y) to a rounded rectangle.
+@inline(always)
+pub fn sd_round_rect(x: f64, y: f64, r: Rect, radius: f64) -> f64 {
+    let hx = r.w * 0.5
+    let hy = r.h * 0.5
+    let k = radius.min(hx).min(hy)
+    let qx = (x - r.x - hx).abs() - hx + k
+    let qy = (y - r.y - hy).abs() - hy + k
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - k
+}
+
+priv fn circle_box(p: Pt, r: f64) -> Rect { rect(p.x - r, p.y - r, 2.0 * r, 2.0 * r) }
+
+// ---------------------------------------------------------------- circles
+
+pub fn fill_circle(mut c: Canvas, p: Pt, r: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || r <= 0.0 { return }
+    let s = c.scale
+    shade_box(mut c, circle_box(p, r + 1.0 / s), col, Blend.Over) { x, y => alpha * cover(pt(x, y).dist(p) - r, s) }
+}
+
+// Ring between two radii.
+pub fn fill_ring(mut c: Canvas, p: Pt, inner: f64, outer: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || outer <= inner { return }
+    let s = c.scale
+    let mid = (inner + outer) * 0.5
+    let half = (outer - inner) * 0.5
+    shade_box(mut c, circle_box(p, outer + 1.0 / s), col, Blend.Over) { x, y =>
+        alpha * cover((pt(x, y).dist(p) - mid).abs() - half, s)
+    }
+}
+
+// Outline of the given width centred on radius `r`.
+pub fn stroke_circle(mut c: Canvas, p: Pt, r: f64, width: f64, col: Rgb, alpha: f64) {
+    fill_ring(mut c, p, r - width * 0.5, r + width * 0.5, col, alpha)
+}
+
+// ---------------------------------------------------------------- rectangles
+
+pub fn fill_rect(mut c: Canvas, r: Rect, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let s = c.scale
+    let h = 0.5 / s
+    // Exact overlap of each pixel with the rectangle, so sub-pixel sizes stay correct.
+    shade_box(mut c, r, col, Blend.Over) { x, y =>
+        let w = ((x + h).min(r.x + r.w) - (x - h).max(r.x)) * s
+        let v = ((y + h).min(r.y + r.h) - (y - h).max(r.y)) * s
+        alpha * w.max(0.0) * v.max(0.0)
+    }
+}
+
+pub fn fill_round_rect(mut c: Canvas, r: Rect, radius: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let s = c.scale
+    shade_box(mut c, r.inflate(1.0 / s), col, Blend.Over) { x, y => alpha * cover(sd_round_rect(x, y, r, radius), s) }
+}
+
+// Outline of the given width centred on the rectangle's edge.
+pub fn stroke_round_rect(mut c: Canvas, r: Rect, radius: f64, width: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let s = c.scale
+    let m = width * 0.5 + 1.0 / s
+    // The band holds the corner arcs as well as the straight edges.
+    shade_frame(mut c, r.inflate(m), 2.0 * m + radius, col, Blend.Over) { x, y =>
+        alpha * cover(sd_round_rect(x, y, r, radius).abs() - width * 0.5, s)
+    }
+}
+
+// ---------------------------------------------------------------- lines
+
+// Round-capped line.
+pub fn draw_line(mut c: Canvas, a: Pt, b: Pt, width: f64, col: Rgb, alpha: f64) {
+    draw_taper(mut c, a, b, width, width, col, alpha)
+}
+
+// Round-capped line whose width changes linearly from `wa` at `a` to `wb` at `b`.
+pub fn draw_taper(mut c: Canvas, a: Pt, b: Pt, wa: f64, wb: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 { return }
+    let s = c.scale
+    shade_segment(mut c, a, b, wa.max(wb) * 0.5, col, Blend.Over) { t, d => alpha * cover(d - lerp(wa, wb, t) * 0.5, s) }
+}
+
+pub fn draw_dashed_line(mut c: Canvas, a: Pt, b: Pt, width: f64, dash: f64, gap: f64, col: Rgb, alpha: f64) {
+    let total = a.dist(b)
+    let n = (total / (dash + gap)).ceil().to_u64()
+    let dir = b.sub(a).norm()
+    for i in 0..n {
+        let at = i.to_f64() * (dash + gap)
+        draw_line(mut c, a.add(dir.mul(at)), a.add(dir.mul((at + dash).min(total))), width, col, alpha)
+    }
+}
+
+// Line from `a` with a triangular head (`head` long) whose tip is exactly `b`. One outline, so it
+// stays even at partial alpha.
+pub fn draw_arrow(mut c: Canvas, a: Pt, b: Pt, width: f64, head: f64, col: Rgb, alpha: f64) {
+    let len = a.dist(b)
+    if len < 0.001 { return }
+    let dir = b.sub(a).norm()
+    let base = b.sub(dir.mul(head.min(len)))
+    let wing = dir.perp().mul(head.min(len) * 0.42)
+    let side = dir.perp().mul((width * 0.5).min(head.min(len) * 0.42))
+    fill_polygon(mut c, [a.add(side), base.add(side), base.add(wing), b, base.sub(wing), base.sub(side), a.sub(side)], col, alpha)
+}
+
+// ---------------------------------------------------------------- polylines and curves
+
+pub fn polyline_length(pts: [Pt]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..pts.len() { sum = sum + pts[i].dist(pts[i - 1]) }
+    sum
+}
+
+// The first `progress` (0..1, by arc length) of a polyline. Its last point is the drawing tip.
+pub fn partial_polyline(pts: [Pt], progress: f64) -> Vec<Pt> {
+    if progress >= 1.0 || pts.len() < 2 { return pts.to_vec() }
+    let left = polyline_length(pts) * progress.max(0.0)
+    let out = [pts[0]].to_vec()
+    for i in 1..pts.len() {
+        let d = pts[i].dist(pts[i - 1])
+        if d >= left {
+            out.push(pts[i - 1].lerp(pts[i], left / d.max(0.000001)))
+            return out
+        }
+        left = left - d
+        out.push(pts[i])
+    }
+    out
+}
+
+// Round joints and caps; safe at any alpha.
+pub fn draw_polyline(mut c: Canvas, pts: [Pt], width: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || pts.is_empty() { return }
+    let s = c.scale
+    for i in 1..pts.len() {
+        mask_segment(mut c, pts[i - 1], pts[i], width * 0.5) { _t, d => cover(d - width * 0.5, s) }
+    }
+    mask_paint(mut c, col, alpha, Blend.Over)
+}
+
+// Manim-style "Create": draws the first `progress` of the path. Draws nothing at 0.
+pub fn draw_polyline_progress(mut c: Canvas, pts: [Pt], width: f64, col: Rgb, alpha: f64, progress: f64) {
+    if progress > 0.0 { draw_polyline(mut c, partial_polyline(pts, progress), width, col, alpha) }
+}
+
+pub fn bezier_at(a: Pt, c1: Pt, c2: Pt, b: Pt, t: f64) -> Pt {
+    let u = 1.0 - t
+    a.mul(u * u * u).add(c1.mul(3.0 * u * u * t)).add(c2.mul(3.0 * u * t * t)).add(b.mul(t * t * t))
+}
+
+pub fn bezier_points(a: Pt, c1: Pt, c2: Pt, b: Pt) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for i in 0..=48u64 { out.push(bezier_at(a, c1, c2, b, i.to_f64() / 48.0)) }
+    out
+}
+
+pub fn draw_cubic_bezier(mut c: Canvas, a: Pt, c1: Pt, c2: Pt, b: Pt, width: f64, col: Rgb, alpha: f64, progress: f64) {
+    draw_polyline_progress(mut c, bezier_points(a, c1, c2, b), width, col, alpha, progress)
+}
+
+// Closed polygon, convex or not, filled with exact pixel coverage.
+pub fn fill_polygon(mut c: Canvas, pts: [Pt], col: Rgb, alpha: f64) {
+    let path = Vec.with_capacity<Seg>(pts.len())
+    for i in 0..pts.len() { path.push(Seg { a: pts[i].mul(c.scale), b: pts[(i + 1) % pts.len()].mul(c.scale) }) }
+    fill_path(mut c, path, col, alpha)
+}

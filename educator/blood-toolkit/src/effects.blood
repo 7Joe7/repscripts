@@ -1,0 +1,168 @@
+namespace btk
+
+// Every effect has compact support: its light or shade reaches exactly zero at `spread`, `blur` or
+// the trail's end, so the culled box never shows an edge.
+
+// Bloom falloff for distance `d` outside a shape: a tight bright core plus a wide soft skirt.
+@inline(always)
+pub fn halo(d: f64, spread: f64) -> f64 {
+    let s = 1.0 - (d / spread).clamp(0.0, 1.0)
+    let s2 = s * s
+    let s4 = s2 * s2
+    0.55 * s2 * s + 0.45 * s4 * s4
+}
+
+// ---------------------------------------------------------------- glow (additive)
+
+pub fn glow_circle(mut c: Canvas, p: Pt, r: f64, spread: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || spread <= 0.0 { return }
+    shade_box(mut c, circle_box(p, r + spread), col, Blend.Add) { x, y => alpha * halo(pt(x, y).dist(p) - r, spread) }
+}
+
+pub fn glow_segment(mut c: Canvas, a: Pt, b: Pt, width: f64, spread: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || spread <= 0.0 { return }
+    shade_segment(mut c, a, b, width * 0.5 + spread, col, Blend.Add) { _t, d => alpha * halo(d - width * 0.5, spread) }
+}
+
+pub fn glow_polyline(mut c: Canvas, pts: [Pt], width: f64, spread: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || spread <= 0.0 { return }
+    for i in 1..pts.len() {
+        mask_segment(mut c, pts[i - 1], pts[i], width * 0.5 + spread) { _t, d => halo(d - width * 0.5, spread) }
+    }
+    mask_paint(mut c, col, alpha, Blend.Add)
+}
+
+// Halo outside the rectangle's edge only; the inside is left alone so text on a card stays clean.
+pub fn glow_round_rect(mut c: Canvas, r: Rect, radius: f64, spread: f64, col: Rgb, alpha: f64) {
+    if alpha <= 0.0 || spread <= 0.0 { return }
+    let s = c.scale
+    shade_frame(mut c, r.inflate(spread), spread + radius + 1.0 / s, col, Blend.Add) { x, y =>
+        let d = sd_round_rect(x, y, r, radius)
+        alpha * halo(d, spread) * (1.0 - cover(d, s))
+    }
+}
+
+// ---------------------------------------------------------------- shadows
+
+// Shadow of a card, offset `dy` downwards. Draw it before the card.
+pub fn soft_shadow_round_rect(mut c: Canvas, r: Rect, radius: f64, blur: f64, dy: f64, alpha: f64) {
+    if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    let q = rect(r.x, r.y + dy, r.w, r.h)
+    shade_box(mut c, q.inflate(blur), BLACK, Blend.Over) { x, y =>
+        alpha * (1.0 - smoothstep(-blur, blur, sd_round_rect(x, y, q, radius + blur * 0.5)))
+    }
+}
+
+pub fn soft_shadow_circle(mut c: Canvas, p: Pt, r: f64, blur: f64, dy: f64, alpha: f64) {
+    if alpha <= 0.0 { return }
+    let q = pt(p.x, p.y + dy)
+    shade_box(mut c, circle_box(q, r + blur), BLACK, Blend.Over) { x, y =>
+        alpha * (1.0 - smoothstep(-blur, blur, pt(x, y).dist(q) - r))
+    }
+}
+
+// ---------------------------------------------------------------- motion blur
+
+// A disc that moved from `a` to `b` while the shutter was open. Each pixel gets the exact fraction
+// of that time the disc covered it, so brightness is conserved.
+pub fn motion_blur_capsule(mut c: Canvas, a: Pt, b: Pt, r: f64, col: Rgb, alpha: f64) {
+    let len = a.dist(b)
+    let s = c.scale
+    if len * s < 0.5 {
+        fill_circle(mut c, a.lerp(b, 0.5), r, col, alpha)
+        return
+    }
+    if alpha <= 0.0 { return }
+    let u = b.sub(a).mul(1.0 / len)
+    let m = r + 1.0 / s
+    let box_ = rect(a.x.min(b.x) - m, a.y.min(b.y) - m, (a.x - b.x).abs() + 2.0 * m, (a.y - b.y).abs() + 2.0 * m)
+    let rim = 0.5 / s
+    shade_box(mut c, box_, col, Blend.Over) { x, y =>
+        let px = x - a.x
+        let py = y - a.y
+        let along = px * u.x + py * u.y
+        let off = (px * u.y - py * u.x).abs()
+        // Half the chord the disc cuts through this pixel; at least half a pixel, so the rim stays smooth.
+        let half = (r * r - off * off).max(0.0).sqrt().max(rim)
+        let hit = (along + half).min(len) - (along - half).max(0.0)
+        alpha * (hit / len).clamp(0.0, 1.0) * cover(off - r, s)
+    }
+}
+
+// A dot centred at `p` moving at `vel` units per second, exposed for `shutter` seconds.
+pub fn motion_blur_dot(mut c: Canvas, p: Pt, vel: Pt, r: f64, shutter: f64, col: Rgb, alpha: f64) {
+    let half = vel.mul(shutter * 0.5)
+    motion_blur_capsule(mut c, p.sub(half), p.add(half), r, col, alpha)
+}
+
+// ---------------------------------------------------------------- particles
+
+// Glowing packets that flow endlessly along a cubic path. Every position is a pure function of
+// (seed, t), so any frame can be rendered alone.
+@derive(Copy)
+pub struct ParticleStream {
+    a: Pt, c1: Pt, c2: Pt, b: Pt,
+    color: Rgb = CYAN,
+    count: u64 = 24,
+    seed: u64 = 1,
+    period: f64 = 1.6, // mean seconds from `a` to `b`
+    size: f64 = 4.0, // dot radius
+    spread: f64 = 14.0, // largest sideways offset from the path
+    trail: f64 = 0.10, // trail length as a fraction of the path
+    glow: f64 = 0.55,
+    shutter: f64 = 0.012,
+}
+
+// Straight stream; adjust fields with `ParticleStream { count: 40, ..stream(a, b) }`.
+pub fn stream(a: Pt, b: Pt) -> ParticleStream { stream_curve(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b) }
+pub fn stream_curve(a: Pt, c1: Pt, c2: Pt, b: Pt) -> ParticleStream { ParticleStream { a, c1, c2, b } }
+
+@derive(Copy)
+pub struct Particle { pos: Pt, vel: Pt, progress: f64, size: f64, alpha: f64, lane: f64 }
+
+priv fn ParticleStream.point(s: ParticleStream, u: f64, lane: f64) -> Pt {
+    let d = bezier_at(s.a, s.c1, s.c2, s.b, u + 0.001).sub(bezier_at(s.a, s.c1, s.c2, s.b, u - 0.001))
+    // Lanes open up after the source and close again at the target.
+    let open = smoothstep(0.0, 0.25, u) * (1.0 - smoothstep(0.75, 1.0, u))
+    bezier_at(s.a, s.c1, s.c2, s.b, u).add(d.norm().perp().mul(lane * open))
+}
+
+// State of particle `i` at time `t` (seconds, >= 0).
+pub fn ParticleStream.at(s: ParticleStream, i: u64, t: f64) -> Particle {
+    let speed = (0.8 + 0.4 * rand01(s.seed, i * 4)) / s.period
+    let phase = t * speed + (i.to_f64() + rand01(s.seed, i * 4 + 1)) / s.count.to_f64()
+    let u = phase.fract()
+    // A new lane and size on every trip, so the loop is not noticeable.
+    let trip = i * 4 + 2 + phase.floor().to_u64() * 1048576
+    let lane = (rand01(s.seed, trip) * 2.0 - 1.0) * s.spread
+    let pos = s.point(u, lane)
+    Particle {
+        pos, vel: s.point(u + 0.004, lane).sub(s.point(u - 0.004, lane)).mul(speed / 0.008), progress: u,
+        size: s.size * (0.7 + 0.6 * rand01(s.seed, trip + 1)),
+        alpha: smoothstep(0.0, 0.1, u) * (1.0 - smoothstep(0.9, 1.0, u)), lane,
+    }
+}
+
+pub fn draw_particles(mut c: Canvas, s: ParticleStream, t: f64, alpha: f64) {
+    if alpha <= 0.0 { return }
+    for i in 0..s.count {
+        let p = s.at(i, t)
+        let a = p.alpha * alpha
+        // Trail: tapering pieces along the path, brightest at the head.
+        let px = c.scale
+        for k in 0..5u64 {
+            let f0 = k.to_f64() / 5.0
+            let f1 = f0 + 0.2
+            let u0 = (p.progress - s.trail * f0).max(0.0)
+            let u1 = (p.progress - s.trail * f1).max(0.0)
+            if u0 <= u1 { break }
+            mask_segment(mut c, s.point(u0, p.lane), s.point(u1, p.lane), p.size) { v, d =>
+                let g = 1.0 - lerp(f0, f1, v)
+                g * g * cover(d - p.size * 0.8 * g, px)
+            }
+        }
+        mask_paint(mut c, s.color, 0.5 * a, Blend.Add)
+        glow_circle(mut c, p.pos, p.size * 0.5, p.size * 5.0, s.color, s.glow * a)
+        motion_blur_dot(mut c, p.pos, p.vel, p.size, s.shutter, s.color.lighten(0.55), a)
+    }
+}
