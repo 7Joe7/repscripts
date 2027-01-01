@@ -127,13 +127,17 @@ def _check(name, ok, actual, expected) -> dict:
     return {"name": name, "ok": bool(ok), "actual": actual, "expected": expected}
 
 
-def video_checks(video: dict) -> list:
+def video_checks(video: dict, allow_high_quality: bool = False) -> list:
     """The video-stream part of the spec. Also decides whether a stream may be copied."""
     size = f"{video.get('width')}x{video.get('height')}"
     fps = round(_fps(video), 3)
     return [
-        _check("resolution", size == f"{WIDTH}x{HEIGHT}", size, f"{WIDTH}x{HEIGHT}"),
-        _check("frame rate", FPS_RANGE[0] <= fps <= FPS_RANGE[1], fps, "30 (29.97-30.03)"),
+        _check("resolution", size in ([f"{WIDTH}x{HEIGHT}", "2560x1440"] if allow_high_quality
+                                       else [f"{WIDTH}x{HEIGHT}"]),
+               size, f"{WIDTH}x{HEIGHT}" + (" or 2560x1440" if allow_high_quality else "")),
+        _check("frame rate", FPS_RANGE[0] <= fps <= FPS_RANGE[1]
+               or (allow_high_quality and 59.94 <= fps <= 60.03),
+               fps, "30 (29.97-30.03)" + (" or 60 (59.94-60.03)" if allow_high_quality else "")),
         _check("video codec", video.get("codec_name") == "h264", video.get("codec_name"), "h264"),
         _check("pixel format", video.get("pix_fmt") == "yuv420p", video.get("pix_fmt"), "yuv420p"),
     ]
@@ -172,7 +176,7 @@ def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: b
         if video is None:
             add("video stream", False, "missing", "H.264")
         else:
-            checks += video_checks(video)
+            checks += video_checks(video, allow_high_quality=True)
 
     faststart = is_faststart(path)
     add("faststart", faststart, "moov first" if faststart else "moov not before mdat",

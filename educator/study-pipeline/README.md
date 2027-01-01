@@ -146,7 +146,7 @@ Exit `0` muxed, by copy or fallback; `1` error, and any earlier output is unchan
 
 | Property | Required |
 | --- | --- |
-| Video | 1280x720, 29.97-30.03 fps, H.264, yuv420p, `moov` before `mdat` |
+| Video | 1280x720 or 2560x1440, 29.97-30.03 or 59.94-60.03 fps, H.264, yuv420p, `moov` before `mdat` |
 | Duration of the 1x cut | under 180 s; with `--long`, 360-720 s |
 | Audio | AAC-LC, 48 kHz, mono |
 | Loudness | -14.5 to -13.5 LUFS, true peak at most -1.0 dBFS |

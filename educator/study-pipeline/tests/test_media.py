@@ -120,5 +120,21 @@ class FfmpegTests(unittest.TestCase):
             self.assertEqual(media.master_audio_main([str(raw), "-o", str(raw)]), 1)
 
 
+class VideoFormatTests(unittest.TestCase):
+    def failed(self, width, height, fps, high_quality=True):
+        from unittest.mock import patch
+        video = {"width": width, "height": height, "codec_name": "h264", "pix_fmt": "yuv420p"}
+        with patch.object(media, "_fps", return_value=fps):
+            return [c["name"] for c in media.video_checks(video, allow_high_quality=high_quality)
+                    if not c["ok"]]
+
+    def test_supported_formats(self):
+        self.assertEqual(self.failed(1280, 720, 30), [])
+        self.assertEqual(self.failed(2560, 1440, 60), [])
+        self.assertEqual(self.failed(2560, 1440, 59.94), [])
+        self.assertEqual(self.failed(640, 360, 24), ["resolution", "frame rate"])
+        self.assertEqual(self.failed(2560, 1440, 60, high_quality=False), ["resolution", "frame rate"])
+
+
 if __name__ == "__main__":
     unittest.main()
