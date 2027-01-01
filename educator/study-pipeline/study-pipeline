@@ -9,6 +9,8 @@ COMMANDS = {
     "mux": ("pipeline.mux", "main", "add narration to rendered clips, copying the video"),
     "check-specs": ("pipeline.media", "check_specs_main", "check a video against the charter specs"),
     "master-audio": ("pipeline.media", "master_audio_main", "loudness-master a file, then check it"),
+    "speed": ("pipeline.speed", "speed_main", "make the sped-up cut to publish from final.mp4"),
+    "scale-chapters": ("pipeline.speed", "scale_chapters_main", "fit chapter times to the sped-up cut"),
     "sync-to-box": ("pipeline.sync_helper", "main", "prepare or verify a Mac -> box sync"),
     "publish": ("pipeline.publish", "main", "publish a video to YouTube (box only)"),
     "state": ("pipeline.state", "main", "daily quotas and project statuses"),
@@ -22,7 +24,7 @@ def main() -> int:
         return getattr(importlib.import_module(module), func)(sys.argv[2:])
     wants_help = name in ("-h", "--help")
     lines = ["usage: study-pipeline <command> [options]   (<command> --help for details)", ""]
-    lines += [f"  {cmd:<14}{text}" for cmd, (_, _, text) in COMMANDS.items()]
+    lines += [f"  {cmd:<16}{text}" for cmd, (_, _, text) in COMMANDS.items()]
     if not wants_help:
         lines.insert(0, f"unknown command: {name}")
     print("\n".join(lines), file=sys.stdout if wants_help else sys.stderr)

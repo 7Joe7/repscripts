@@ -10,8 +10,10 @@ The code lives in `/Users/jerneker/repscripts/educator/study-pipeline` on the Ma
 | `./study-pipeline mux` | both | Join rendered clips and add the narration, copying the video |
 | `./study-pipeline check-specs` | both | Check a video against the charter specs |
 | `./study-pipeline master-audio` | both | Loudness-master the audio, then check specs |
+| `./study-pipeline speed` | both | Make the 1.5x cut to publish from `final.mp4`, mastered to spec |
+| `./study-pipeline scale-chapters` | both | Fit the description's chapter times to the 1.5x cut |
 | `./study-pipeline sync-to-box` | both | MD5 manifest (Mac), verification (box) |
-| `./study-pipeline publish` | box | Upload to YouTube, playlist, log |
+| `./study-pipeline publish` | box | Upload to YouTube, playlists, log |
 | `./study-pipeline state` | Mac | Daily quotas and project statuses |
 | `./watcher.py` | Mac | Find new events and POST them to Educator |
 
@@ -60,19 +62,25 @@ Reviews, specs and state run on the Mac. `B` is the box folder, e.g. `/workspace
    ./study-pipeline review-round --project demo --stage video --round 1 --subject ai_maths \
      --video final.mp4 --script script.md --scene p2c1/scene.py --contact-sheets p2c1/contact_sheets
    ```
-3. **Prepare the sync.** Put `thumbnail.png` and `DESCRIPTION.md` next to `final.mp4` and `script.md` first.
+3. **Make the 1.5x cut.** Since 1 Jan 2027 every new video is produced and reviewed at 1x and published at 1.5x. Add `--long` for a long video. Write `DESCRIPTION.md` with 1x chapter times; skip `scale-chapters` if it has none.
    ```bash
-   ./study-pipeline sync-to-box prepare --project demo --project-dir $P --box-dir $B
+   nice -n 10 ./study-pipeline speed $P/final.mp4 &&          # writes final_1.5.mp4
+   ./study-pipeline scale-chapters $P/DESCRIPTION.md          # writes DESCRIPTION_1.5.md
+   ```
+4. **Prepare the sync.** Put `thumbnail.png` and `script.md` in the same folder first. Without chapters, list `DESCRIPTION.md` instead of `DESCRIPTION_1.5.md`.
+   ```bash
+   ./study-pipeline sync-to-box prepare --project demo --project-dir $P --box-dir $B \
+     --files final_1.5.mp4 thumbnail.png DESCRIPTION_1.5.md script.md
    ```
    Make the printed CopyToBox copies.
-4. **On the box: verify, then dry run.** Read the dry-run summary before going live.
+5. **On the box: verify, then dry run.** Read the dry-run summary before going live.
    ```bash
    cd /workspace/repscripts/educator/study-pipeline && PY=/workspace/study_videos/venv/bin/python
    $PY study-pipeline sync-to-box verify --manifest $B/sync_manifest.json --box-dir $B &&
-   $PY publish.py --project-dir $B --lang en --subject ai_maths --privacy public --dry-run
+   $PY publish.py --project-dir $B --lang en --subject ai_maths --kind fundamental --privacy public --dry-run
    ```
-5. **Publish:** the same `publish.py` command without `--dry-run`.
-6. **Record it on the Mac.**
+6. **Publish:** the same `publish.py` command without `--dry-run`.
+7. **Record it on the Mac.**
    ```bash
    ./study-pipeline state mark-synced --project demo &&
    ./study-pipeline state record --project demo --kind en_short --url <url>
@@ -133,17 +141,19 @@ Exit `0` muxed, by copy or fallback; `1` error, and any earlier output is unchan
 ## check-specs
 
 ```
-./study-pipeline check-specs FILE [--long] [--max-duration SEC] [--json] [--json-out PATH]
+./study-pipeline check-specs FILE [--speed N] [--long] [--max-duration SEC] [--json] [--json-out PATH]
 ```
 
 | Property | Required |
 | --- | --- |
 | Video | 1280x720, 29.97-30.03 fps, H.264, yuv420p, `moov` before `mdat` |
-| Duration | under 180 s; with `--long`, 360-720 s |
+| Duration of the 1x cut | under 180 s; with `--long`, 360-720 s |
 | Audio | AAC-LC, 48 kHz, mono |
 | Loudness | -14.5 to -13.5 LUFS, true peak at most -1.0 dBFS |
 
-`--max-duration` replaces the upper limit. Exit `0` pass, `2` violation, `1` error.
+`--speed` is the speed of the file being checked, default 1. Its duration is multiplied by that speed before the limits apply, so `--speed 1.5 --long` accepts a file of 240-480 s. Sped-up files may be two frames over a limit, for rounding. A file whose speed mark (see [speed](#speed)) differs from `--speed` fails.
+
+`--max-duration` replaces the upper limit, also measured at 1x. Exit `0` pass, `2` violation, `1` error.
 
 ## master-audio
 
@@ -157,6 +167,31 @@ The -1.5 target leaves 0.5 dB of room under the -1.0 dBFS limit, because AAC enc
 
 Very peaky audio can still end up above -1.0 dBFS after AAC encoding, or below the loudness range. That gives exit `2`. Compress or limit the narration first, then master again.
 
+## speed
+
+```
+./study-pipeline speed INPUT [-o OUTPUT] [--speed N] [--long] [--max-duration SEC] [--json]
+```
+
+Makes the cut to publish from the approved 1x cut. Default speed 1.5 (above 1, up to 2); default output `<name>_<speed>.mp4` next to the input, so `final.mp4` gives `final_1.5.mp4`.
+
+- **Video:** 30 fps, H.264 (`-preset medium -crf 18`), yuv420p, faststart. **Audio:** same pitch, AAC-LC 48 kHz mono 128k.
+- **Loudness:** gain plus a limiter, adjusted and repeated until `check-specs` passes, at most 8 times. The video is encoded only once.
+- **Speed mark:** the file's `comment` tag is set to e.g. `speed=1.5`. `publish` needs it to tell a sped-up cut from a 1x cut.
+- **Safety:** the input is never overwritten, and a file that is already sped up is refused. The output appears only after it passes every check; otherwise an earlier output stays as it was.
+
+Exit `0` written and passed; `2` the 1x cut has the wrong length, is already sped up, or the specs could not be met; `1` other error.
+
+## scale-chapters
+
+```
+./study-pipeline scale-chapters DESCRIPTION.md [-o OUTPUT] [--speed N]
+```
+
+Divides the chapter times by the speed, rounding down to whole seconds, and writes `DESCRIPTION_1.5.md`. Only times at the start of a line count (`1:30 Title`, `- 1:30 Title`, `(1:30) Title`); times inside the text and in the title stay as they are. It warns if a chapter gets shorter than 10 s, because YouTube then shows no chapters.
+
+The first line of the result is `<!-- chapters: 1.5x -->`. `publish` checks it and removes it. A file with that line is never scaled again (exit `2`). Exit `2` also means there were no chapter times.
+
 ## sync-to-box
 
 ```
@@ -169,16 +204,19 @@ Very peaky audio can still end up above -1.0 dBFS after AAC encoding, or below t
 ## publish
 
 ```
---project-dir DIR      finds final.mp4, thumbnail.png, DESCRIPTION.md
+--project-dir DIR      finds final_1.5.mp4, thumbnail.png, DESCRIPTION_1.5.md (else DESCRIPTION.md)
+--speed N              speed of the cut to publish; default 1.5. --speed 1 publishes final.mp4
 --file --thumbnail --description-file PATH    explicit files instead
 --title TEXT           overrides the title in DESCRIPTION.md
 --lang en|es           required; selects the channel
---subject KEY          required; English or Spanish key
+--subject KEY[,KEY]    required; English or Spanish keys. One upload, added to each playlist
+--kind fundamental|trending    sets the place in the playlist; default end
 --privacy public|private|unlisted    default private
---position N           0-based playlist position; default end
+--position N           0-based playlist position; overrides --kind
+--position KEY=N[,KEY=N]    the same with several playlists; those not named follow --kind
 --tags a,b  --log-note TEXT
 --long                 use the long-video duration limits in the spec check
---skip-spec-check
+--skip-spec-check      the speed of the file and chapter times is still checked
 --dry-run              check everything, including the live channel; change nothing
 --offline-dry-run      the same without the YouTube API
 --json                 print JSON only
@@ -191,10 +229,24 @@ Very peaky audio can still end up above -1.0 dBFS after AAC encoding, or below t
 | `statistics` | `estadistica` |
 | `ai_maths` | `matematicas_de_la_ia` |
 | `future_history` | `historias_del_futuro` |
+| `law_policy` | none; `--lang es` stops before uploading |
+| `physics` | none |
+| `computing` | none |
 
-`DESCRIPTION.md`: the first non-empty line is the title, then a blank line, then the description.
+Playlist IDs come from `playlists.json`. All requested playlists and positions are checked before uploading.
 
-Live order: spec check, channel check, upload, thumbnail, playlist and `playlists.json`, log entry.
+**Order.** A subject playlist has fundamentals in learning order, then a block of trending and applied videos.
+
+- `--kind fundamental` inserts just before the block. To place it earlier in the learning order, give `--position`.
+- `--kind trending` appends. So does leaving out `--kind`, but then a playlist without a block does not get one.
+- `future_history` is a storytelling series: it always appends unless `--position` is given.
+- The block starts at the title in the playlist's optional `trending_from` field in `playlists.json`. `publish` sets it when a trending video opens a block. Until then, `TRENDING_FROM` in `pipeline/publish.py` gives the start for the playlists that had a block on 1 Jan 2027. If you rename or remove that first video, update `trending_from`; otherwise `--kind fundamental` stops with exit `2`.
+
+**Speed.** The file's speed mark must match `--speed`; a file without a mark counts as 1x. So a 1x cut is only published with `--speed 1`, and a 1.5x cut made by hand must be made again with [speed](#speed). Chapter times must match too. If they were scaled by hand, add `<!-- chapters: 1.5x -->` as the first line.
+
+`DESCRIPTION.md`: the first non-empty line is the title, then a blank line, then the description. The thumbnail must be a PNG or JPEG.
+
+Live order: playlist, speed and spec checks, channel check, upload, thumbnail, each playlist and `playlists.json`, log entry.
 
 **Exit:** `0` success; `42` `uploadLimitExceeded` (nothing else changed); `2` validation, spec or channel failure; `1` other error.
 
@@ -351,4 +403,4 @@ cd /Users/jerneker/repscripts
 python3 -m unittest discover -s educator/study-pipeline/tests -v
 ```
 
-The tests use temporary folders, stand-in reviewers and a mock YouTube client. They contact no outside service. The mux and mastering tests run ffmpeg on short generated clips, and are skipped if it is missing. Do not run them during a render.
+The tests use temporary folders, stand-in reviewers and a mock YouTube client. They contact no outside service. The mux, mastering and speed tests run ffmpeg on short generated clips, and are skipped if it is missing. Do not run them during a render.

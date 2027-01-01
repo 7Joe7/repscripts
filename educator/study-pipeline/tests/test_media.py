@@ -56,6 +56,17 @@ class DurationTests(unittest.TestCase):
         self.assertFalse(self.ok(721, True, None))
         self.assertTrue(self.ok(721, True, 800))
 
+    def test_limits_apply_to_the_1x_cut(self):
+        for seconds, long, ok in ((332, True, True), (240, True, True), (480, True, True),
+                                  (239.95, True, True), (480.05, True, True),  # frame rounding
+                                  (239.8, True, False), (480.2, True, False), (498, True, False),
+                                  (119.9, False, True), (120.05, False, True), (120.2, False, False)):
+            with self.subTest(seconds=seconds, long=long):
+                self.assertEqual(self.ok(seconds, long, None, 1.5), ok)
+        self.assertFalse(self.ok(332, True, None))
+        self.assertFalse(self.ok(359.99, True, None))  # no tolerance at 1x
+        self.assertTrue(self.ok(300, True, None, 1.25))
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
 class FfmpegTests(unittest.TestCase):

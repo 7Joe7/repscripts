@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-from .common import (EXIT_FAILED_CHECK, EXIT_OK, ArgParser, PipelineError, run_main, to_json,
-                     write_json)
+from .common import (EXIT_FAILED_CHECK, EXIT_OK, ArgParser, PipelineError, run_main, speed_value,
+                     to_json, write_json)
 
 WIDTH, HEIGHT = 1280, 720
 FPS_RANGE = (29.97, 30.03)
@@ -19,6 +20,8 @@ LUFS_RANGE = (-14.5, -13.5)
 MAX_TRUE_PEAK = -1.0
 SHORT_MAX_SECONDS = 180.0
 LONG_RANGE_SECONDS = (360.0, 720.0)
+# A sped-up file may be this much off at a limit: two frames, for frame and AAC packet rounding.
+SPEED_ROUNDING_SECONDS = 2 / 30
 # Master below MAX_TRUE_PEAK, because AAC encoding can push inter-sample peaks up again.
 TRUE_PEAK_TARGET = -1.5
 TOOL_TIMEOUT_SECONDS = 1800
@@ -50,6 +53,18 @@ def probe(path: Path) -> dict:
 
 def _stream(info: dict, kind: str):
     return next((s for s in info.get("streams", []) if s.get("codec_type") == kind), None)
+
+
+def speed_marker(speed: float) -> str:
+    """The `comment` tag that the speed command writes into its output."""
+    return f"speed={speed:g}"
+
+
+def marked_speed(info: dict):
+    """Speed recorded in a probed file by the speed command, or None."""
+    comment = info.get("format", {}).get("tags", {}).get("comment", "")
+    match = re.fullmatch(r"speed=(\d+(?:\.\d+)?)", comment)
+    return float(match.group(1)) if match else None
 
 
 def is_faststart(path: Path) -> bool:
@@ -124,17 +139,25 @@ def video_checks(video: dict) -> list:
     ]
 
 
-def _duration_check(seconds: float, long: bool, max_duration):
+def _duration_check(seconds: float, long: bool, max_duration, speed: float = 1.0):
+    """The limits always apply to the 1x cut, so a sped-up file is converted back first."""
+    unit = "s" if speed == 1 else "s at 1x"
+    tolerance = 0 if speed == 1 else SPEED_ROUNDING_SECONDS * speed
+    seconds *= speed
     if long:
         low = LONG_RANGE_SECONDS[0]
         high = LONG_RANGE_SECONDS[1] if max_duration is None else max_duration
-        return low <= seconds <= high, f"{low:g}-{high:g} s"
+        return low - tolerance <= seconds <= high + tolerance, f"{low:g}-{high:g} {unit}"
     high = SHORT_MAX_SECONDS if max_duration is None else max_duration
-    return 0 < seconds < high, f"< {high:g} s"
+    return 0 < seconds < high + tolerance, f"< {high:g} {unit}"
 
 
-def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: bool = False) -> dict:
-    """Check a file against the charter specs. `audio_only` skips the video-stream checks."""
+def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: bool = False,
+                speed: float = 1.0) -> dict:
+    """Check a file against the charter specs. `audio_only` skips the video-stream checks.
+
+    `speed` is how much faster the file plays than its 1x cut.
+    """
     path = Path(path)
     if not path.is_file():
         raise PipelineError(f"file not found: {path}")
@@ -156,8 +179,12 @@ def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: b
         "moov before mdat")
 
     seconds = round(float(info.get("format", {}).get("duration", 0)), 3)
-    ok, expected = _duration_check(seconds, long, max_duration)
-    add("duration", ok, seconds, expected)
+    ok, expected = _duration_check(seconds, long, max_duration, speed)
+    add("duration", ok, seconds if speed == 1 else f"{seconds} ({seconds * speed:.3f} at 1x)", expected)
+    marked = marked_speed(info)
+    if marked is not None or speed != 1:
+        add("speed", marked in (None, speed), "not marked in file" if marked is None else f"{marked:g}x",
+            f"{speed:g}x")
 
     lufs = peak = None
     if audio is None:
@@ -178,6 +205,7 @@ def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: b
         "file": str(path),
         "ok": all(c["ok"] for c in checks),
         "duration_seconds": seconds,
+        "speed": speed,
         # Silence measures as -inf, which is not valid JSON.
         "integrated_lufs": lufs if lufs is not None and math.isfinite(lufs) else None,
         "true_peak_dbfs": peak if peak is not None and math.isfinite(peak) else None,
@@ -288,7 +316,7 @@ def master_audio(source: Path, output: Path, long: bool = False, max_duration=No
 # --- CLI ---------------------------------------------------------------------
 
 def _add_common(parser):
-    parser.add_argument("--long", action="store_true", help="long video: accept 360-720 s")
+    parser.add_argument("--long", action="store_true", help="long video: accept 360-720 s at 1x")
     parser.add_argument("--max-duration", type=float, metavar="SEC", help="override the upper limit")
     parser.add_argument("--json", action="store_true", help="print JSON instead of markdown")
 
@@ -297,9 +325,11 @@ def _check_specs(argv) -> int:
     parser = ArgParser(prog="check-specs", description="Check a video against the charter specs.")
     parser.add_argument("file", type=Path)
     _add_common(parser)
+    parser.add_argument("--speed", type=speed_value, default=1.0,
+                        help="speed of this file; length limits apply to the 1x cut (default: 1)")
     parser.add_argument("--json-out", type=Path, help="also write the JSON result to this file")
     args = parser.parse_args(argv)
-    result = check_specs(args.file, args.long, args.max_duration)
+    result = check_specs(args.file, args.long, args.max_duration, speed=args.speed)
     if args.json_out:
         write_json(args.json_out, result)
     print(to_json(result) if args.json else specs_markdown(result))

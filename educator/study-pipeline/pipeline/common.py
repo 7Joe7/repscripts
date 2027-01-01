@@ -20,13 +20,19 @@ PIPELINE_DIR = Path.home() / ".study-pipeline"
 REVIEW_ROOT = Path.home() / ".study-review"
 LOCAL_RENDER_ROOT = Path.home() / ".study-videos-local"
 
-# English subject key -> (Spanish key, display name)
+# New videos are produced and reviewed at 1x and published at this speed.
+DEFAULT_SPEED = 1.5
+
+# English subject key -> (Spanish key or None if there is no Spanish playlist, display name)
 SUBJECTS = {
     "electronics": ("electronica", "Electronics"),
     "biology": ("biologia", "Biology"),
     "statistics": ("estadistica", "Statistics"),
     "ai_maths": ("matematicas_de_la_ia", "AI Maths"),
     "future_history": ("historias_del_futuro", "Histories from the Future"),
+    "law_policy": (None, "Law & Policy"),
+    "physics": (None, "Physics"),
+    "computing": (None, "Computing"),
 }
 
 
@@ -52,8 +58,21 @@ def subject_key(subject: str) -> str:
     for english, (spanish, _) in SUBJECTS.items():
         if wanted in (english, spanish):
             return english
-    known = ", ".join(f"{en}/{es}" for en, (es, _) in SUBJECTS.items())
+    known = ", ".join(f"{en}/{es}" if es else en for en, (es, _) in SUBJECTS.items())
     raise PipelineError(f"unknown subject {subject!r} (known: {known})", EXIT_FAILED_CHECK)
+
+
+def speed_value(text: str) -> float:
+    """argparse type for a playback speed."""
+    speed = float(text)
+    if not 1 <= speed <= 2:
+        raise argparse.ArgumentTypeError("speed must be from 1 to 2")
+    return speed
+
+
+def at_speed(path: Path, speed: float) -> Path:
+    """final.mp4 -> final_1.5.mp4; the 1x file keeps its plain name."""
+    return path if speed == 1 else path.with_name(f"{path.stem}_{speed:g}{path.suffix}")
 
 
 def now_prague() -> datetime:
