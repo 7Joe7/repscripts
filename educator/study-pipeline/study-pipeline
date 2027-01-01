@@ -6,6 +6,7 @@ import sys
 
 COMMANDS = {
     "review-round": ("pipeline.review_round", "main", "run one script/video review round"),
+    "mux": ("pipeline.mux", "main", "add narration to rendered clips, copying the video"),
     "check-specs": ("pipeline.media", "check_specs_main", "check a video against the charter specs"),
     "master-audio": ("pipeline.media", "master_audio_main", "loudness-master a file, then check it"),
     "sync-to-box": ("pipeline.sync_helper", "main", "prepare or verify a Mac -> box sync"),

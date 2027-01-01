@@ -19,7 +19,8 @@ class CliTests(unittest.TestCase):
     def test_help_for_every_command(self):
         overview = run(REPO / "study-pipeline", "--help")
         self.assertEqual(overview.returncode, 0)
-        for command in ("review-round", "check-specs", "master-audio", "sync-to-box", "publish", "state"):
+        for command in ("review-round", "mux", "check-specs", "master-audio", "sync-to-box", "publish",
+                        "state"):
             with self.subTest(command=command):
                 self.assertIn(command, overview.stdout)
                 self.assertEqual(run(REPO / "study-pipeline", command, "--help").returncode, 0)

@@ -7,6 +7,7 @@ import math
 import os
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 from .common import (EXIT_FAILED_CHECK, EXIT_OK, ArgParser, PipelineError, run_main, to_json,
@@ -21,6 +22,9 @@ LONG_RANGE_SECONDS = (360.0, 720.0)
 # Master below MAX_TRUE_PEAK, because AAC encoding can push inter-sample peaks up again.
 TRUE_PEAK_TARGET = -1.5
 TOOL_TIMEOUT_SECONDS = 1800
+# Used only when a video stream misses the spec and therefore cannot be copied.
+REENCODE_SETTINGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
+                     "-r", "30"]
 
 
 # --- probing -----------------------------------------------------------------
@@ -40,7 +44,7 @@ def _run_tool(cmd: list) -> subprocess.CompletedProcess:
 
 def probe(path: Path) -> dict:
     proc = _run_tool(["ffprobe", "-v", "error", "-show_streams", "-show_format",
-                      "-of", "json", str(path)])
+                      "-show_data_hash", "md5", "-of", "json", str(path)])
     return json.loads(proc.stdout)
 
 
@@ -104,6 +108,22 @@ def _fps(stream: dict) -> float:
     return float(num) / float(den or 1) if float(den or 1) else 0.0
 
 
+def _check(name, ok, actual, expected) -> dict:
+    return {"name": name, "ok": bool(ok), "actual": actual, "expected": expected}
+
+
+def video_checks(video: dict) -> list:
+    """The video-stream part of the spec. Also decides whether a stream may be copied."""
+    size = f"{video.get('width')}x{video.get('height')}"
+    fps = round(_fps(video), 3)
+    return [
+        _check("resolution", size == f"{WIDTH}x{HEIGHT}", size, f"{WIDTH}x{HEIGHT}"),
+        _check("frame rate", FPS_RANGE[0] <= fps <= FPS_RANGE[1], fps, "30 (29.97-30.03)"),
+        _check("video codec", video.get("codec_name") == "h264", video.get("codec_name"), "h264"),
+        _check("pixel format", video.get("pix_fmt") == "yuv420p", video.get("pix_fmt"), "yuv420p"),
+    ]
+
+
 def _duration_check(seconds: float, long: bool, max_duration):
     if long:
         low = LONG_RANGE_SECONDS[0]
@@ -123,18 +143,13 @@ def check_specs(path: Path, long: bool = False, max_duration=None, audio_only: b
     checks = []
 
     def add(name, ok, actual, expected):
-        checks.append({"name": name, "ok": bool(ok), "actual": actual, "expected": expected})
+        checks.append(_check(name, ok, actual, expected))
 
     if not audio_only:
         if video is None:
             add("video stream", False, "missing", "H.264")
         else:
-            size = f"{video.get('width')}x{video.get('height')}"
-            fps = round(_fps(video), 3)
-            add("resolution", size == f"{WIDTH}x{HEIGHT}", size, f"{WIDTH}x{HEIGHT}")
-            add("frame rate", FPS_RANGE[0] <= fps <= FPS_RANGE[1], fps, "30 (29.97-30.03)")
-            add("video codec", video.get("codec_name") == "h264", video.get("codec_name"), "h264")
-            add("pixel format", video.get("pix_fmt") == "yuv420p", video.get("pix_fmt"), "yuv420p")
+            checks += video_checks(video)
 
     faststart = is_faststart(path)
     add("faststart", faststart, "moov first" if faststart else "moov not before mdat",
@@ -178,20 +193,63 @@ def specs_markdown(result: dict) -> str:
     return "\n".join(lines)
 
 
+# --- copy or re-encode (shared with mux.py) ----------------------------------
+
+def refuse_overwrite(output: Path, inputs: list) -> None:
+    for path in inputs:
+        # samefile also catches hard links and case-only differences on macOS.
+        if path.resolve() == output.resolve() or (output.exists() and os.path.samefile(path, output)):
+            raise PipelineError("output must be a different file from the input")
+
+
+def temp_output(output: Path) -> Path:
+    """Write next to the target and rename, so a failed run never clobbers an earlier good file."""
+    return output.with_name(f".{output.stem}.{os.getpid()}.tmp{output.suffix or '.mp4'}")
+
+
+def copy_problems(paths: list, streams: list) -> list:
+    """Reasons why these video streams cannot be copied (and joined); empty if they can."""
+    problems = [f"{path.name}: {c['name']} is {c['actual']}, expected {c['expected']}"
+                for path, stream in zip(paths, streams) for c in video_checks(stream) if not c["ok"]]
+    # Joined clips share one set of decoder parameters and one clock in the output.
+    for key, name in (("extradata_hash", "H.264 parameters"), ("time_base", "time base")):
+        if len({stream.get(key) for stream in streams}) > 1:
+            problems.append(f"clips have different {name}")
+    return problems
+
+
+def warn_reencode(problems: list) -> None:
+    print(f"WARNING: cannot copy the video; failed checks: {'; '.join(problems)}\n"
+          f"WARNING: falling back to re-encoding with {' '.join(REENCODE_SETTINGS)}", file=sys.stderr)
+
+
+def reencode_args(count: int) -> list:
+    """ffmpeg arguments that bring the video of inputs 0 to count-1 to spec and join them."""
+    fix = (f"fps=30,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:out_range=tv,"
+           f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+    if count == 1:
+        graph = f"[0:v:0]{fix}[v]"
+    else:
+        graph = "".join(f"[{i}:v:0]{fix}[v{i}];" for i in range(count))
+        graph += "".join(f"[v{i}]" for i in range(count)) + f"concat=n={count}:v=1:a=0[v]"
+    return ["-filter_complex", graph, "-map", "[v]", *REENCODE_SETTINGS]
+
+
 # --- mastering ---------------------------------------------------------------
 
 def master_audio(source: Path, output: Path, long: bool = False, max_duration=None,
                  true_peak_target: float = TRUE_PEAK_TARGET) -> dict:
-    """Two-pass loudnorm to AAC-LC mono; the video stream (if any) is copied untouched."""
+    """Two-pass loudnorm to AAC-LC mono; a video stream that meets the spec is copied untouched."""
     source, output = Path(source), Path(output)
     if not source.is_file():
         raise PipelineError(f"file not found: {source}")
-    if source.resolve() == output.resolve():
-        raise PipelineError("output must be a different file from the input")
+    refuse_overwrite(output, [source])
     info = probe(source)
     if _stream(info, "audio") is None:
         raise PipelineError(f"no audio stream in {source}")
-    has_video = _stream(info, "video") is not None
+    video = _stream(info, "video")
+    has_video = video is not None
+    problems = copy_problems([source], [video]) if has_video else []
 
     first = measure_loudness(source, mono=True, true_peak_target=true_peak_target)
     if not math.isfinite(float(first["input_i"])):
@@ -203,10 +261,12 @@ def master_audio(source: Path, output: Path, long: bool = False, max_duration=No
         f":offset={first['target_offset']}:linear=true"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    # Write next to the target and rename, so a failed run never clobbers an earlier good file.
-    tmp = output.with_name(f".{output.stem}.{os.getpid()}.tmp{output.suffix or '.mp4'}")
+    tmp = temp_output(output)
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-v", "error", "-y", "-i", str(source)]
-    if has_video:
+    if problems:
+        warn_reencode(problems)
+        cmd += reencode_args(1)
+    elif has_video:
         cmd += ["-map", "0:v:0", "-c:v", "copy"]
     cmd += ["-map", "0:a:0", "-af", audio_filter, "-c:a", "aac", "-profile:a", "aac_low",
             "-b:a", "128k", "-ar", "48000", "-ac", "1", "-movflags", "+faststart", str(tmp)]

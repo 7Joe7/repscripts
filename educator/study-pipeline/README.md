@@ -7,6 +7,7 @@ The code lives in `/Users/jerneker/repscripts/educator/study-pipeline` on the Ma
 | Command | Runs on | Purpose |
 | --- | --- | --- |
 | `./study-pipeline review-round` | Mac | Run Claude and Neon as independent reviewers, collect verdicts |
+| `./study-pipeline mux` | both | Join rendered clips and add the narration, copying the video |
 | `./study-pipeline check-specs` | both | Check a video against the charter specs |
 | `./study-pipeline master-audio` | both | Loudness-master the audio, then check specs |
 | `./study-pipeline sync-to-box` | both | MD5 manifest (Mac), verification (box) |
@@ -15,6 +16,32 @@ The code lives in `/Users/jerneker/repscripts/educator/study-pipeline` on the Ma
 | `./watcher.py` | Mac | Find new events and POST them to Educator |
 
 **Exit codes:** `0` success, `1` error (including bad arguments), `2` a check failed (REVISE, spec violation, mismatch). `publish` also uses `42` for YouTube's upload limit.
+
+## Starting a render folder
+
+**Every new project (English, Spanish or long) starts from `templates/final.sh` in this repo. Never copy `final.sh`, `build.sh` or an ffmpeg mux command from an older project:** those re-encode the video, which is slow, saturates the CPU and changes Manim's output.
+
+```bash
+cp /Users/jerneker/repscripts/educator/study-pipeline/templates/final.sh $P/p2c1/final.sh
+```
+
+Edit only the project settings at the top:
+
+| Setting | Meaning |
+| --- | --- |
+| `SCENE_FILE` | The Manim file, e.g. `scene.py` |
+| `SCENES` | One scene, `(Tobacco)`, or several in playing order, `(Beat1 Beat2 Beat3)` |
+| `NARRATION` | The narration file, relative to the render folder |
+
+| Command | Does |
+| --- | --- |
+| `./final.sh` | Renders each scene in turn, muxes to `render.mp4`, prints stream and loudness details, makes contact sheets |
+| `./final.sh mux` | The same without rendering |
+| `./final.sh preview` | Renders at 5 fps for a layout check; makes contact sheets if there is a single scene |
+
+- The template calls this repo's `study-pipeline` by absolute path, so changes here reach every project. It is for the Mac only.
+- It waits up to 30 minutes for other manim or ffmpeg jobs, and runs heavy steps one at a time under `nice -n 10`.
+- Contact sheets depend on the project's beat timing. Put a `sheets.sh VIDEO OUTDIR` next to `final.sh`; without it they are skipped.
 
 ## Full video recipe
 
@@ -25,9 +52,10 @@ Reviews, specs and state run on the Mac. `B` is the box folder, e.g. `/workspace
    ./study-pipeline review-round --project demo --stage script --round 1 --subject ai_maths \
      --script script.md --audio p1c1/narration.wav --whisper p1c1/whisper.txt --timing p1c1/timing.json
    ```
-2. **Render, master, review the video.**
+2. **Render, master, review the video.** `final.sh` comes from the [template](#starting-a-render-folder).
    ```bash
    P=~/.study-review/demo
+   $P/p2c1/final.sh &&
    ./study-pipeline master-audio $P/p2c1/render.mp4 -o $P/final.mp4 &&
    ./study-pipeline review-round --project demo --stage video --round 1 --subject ai_maths \
      --video final.mp4 --script script.md --scene p2c1/scene.py --contact-sheets p2c1/contact_sheets
@@ -86,6 +114,22 @@ claude -p "<prompt>" --model claude-opus-5-6
 ~/.local/bin/agy --model gemini-4-neon-high -p "<prompt>"
 ```
 
+## mux
+
+```
+./study-pipeline mux VIDEO [VIDEO ...] --audio NARRATION -o OUTPUT.mp4 [--json]
+```
+
+Joins the clips in the order given and adds the narration. `final.sh` calls it; to run it by hand, put `nice -n 10` in front.
+
+- **Video:** copied (`-c:v copy`) if every clip is H.264, yuv420p, 1280x720 and 29.97-30.03 fps on average. Several clips must also have the same H.264 parameters and time base, which clips from the same Manim setup do.
+- **Fallback:** if any check fails, all clips are re-encoded with `libx264 -preset medium -crf 16 -pix_fmt yuv420p -r 30`. They are converted to 30 fps and scaled to 1280x720, with black bars if the shape differs. A `WARNING` on stderr names the failed checks. Fix the render settings when you see it.
+- **Audio:** AAC-LC, 192k, 48 kHz, mono, with no gain or limiting. `master-audio` sets the loudness later.
+- **Length:** nothing is trimmed. If the narration and the video differ in length, the output keeps both lengths.
+- **Safety:** the output may not be one of the inputs. The new file replaces an earlier one only after its video format, duration, faststart and (when copying) frame count have been checked.
+
+Exit `0` muxed, by copy or fallback; `1` error, and any earlier output is unchanged. `--json` reports `video` (`copy` or `re-encode`) and `failed_checks`.
+
 ## check-specs
 
 ```
@@ -107,7 +151,7 @@ claude -p "<prompt>" --model claude-opus-5-6
 ./study-pipeline master-audio INPUT -o OUTPUT [--true-peak-target DB] [--long] [--max-duration SEC] [--json]
 ```
 
-Two-pass loudnorm (`I=-14:TP=-1.5:LRA=11`) to AAC-LC 48 kHz mono 128k. The video stream is copied. Audio-only input works too, and then only the audio checks run. Exit `0` mastered and passed, `2` mastered but the spec check failed, `1` error.
+Two-pass loudnorm (`I=-14:TP=-1.5:LRA=11`) to AAC-LC 48 kHz mono 128k. The video stream is copied; if it misses the video spec, it is re-encoded with the same warning and settings as in [mux](#mux). Audio-only input works too, and then only the audio checks run. Exit `0` mastered and passed, `2` mastered but the spec check failed, `1` error.
 
 The -1.5 target leaves 0.5 dB of room under the -1.0 dBFS limit, because AAC encoding can raise peaks. `--true-peak-target` changes the target, not the limit that is checked.
 
@@ -307,4 +351,4 @@ cd /Users/jerneker/repscripts
 python3 -m unittest discover -s educator/study-pipeline/tests -v
 ```
 
-The tests use temporary folders, stand-in reviewers and a mock YouTube client. They contact no outside service. The mastering tests are skipped if ffmpeg is missing.
+The tests use temporary folders, stand-in reviewers and a mock YouTube client. They contact no outside service. The mux and mastering tests run ffmpeg on short generated clips, and are skipped if it is missing. Do not run them during a render.
