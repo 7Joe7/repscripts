@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly metrics collection
+
+[Timer]
+OnCalendar=*-*-* *:05:00
+RandomizedDelaySec=120
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

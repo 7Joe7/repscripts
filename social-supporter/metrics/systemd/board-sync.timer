@@ -1,0 +1,11 @@
+[Unit]
+Description=Project board sync every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=30
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

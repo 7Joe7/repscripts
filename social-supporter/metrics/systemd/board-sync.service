@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull the project board and copy it into the metrics dashboard directory
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/board-sync
+TimeoutStartSec=2min
+Nice=10

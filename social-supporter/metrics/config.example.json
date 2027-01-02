@@ -1,0 +1,37 @@
+{
+  "output_dir": "~/metrics",
+  "meta": {
+    "secrets_file": "~/.config/metrics/meta.json",
+    "api_base": "https://graph.facebook.com/v27.0",
+    "brands": [
+      {"key": "sealedbox", "label": "sealedbox.cz"},
+      {"key": "dailylethal", "label": "DailyLethal"}
+    ]
+  },
+  "youtube": {
+    "api_key_file": "~/.config/metrics/youtube_api_key",
+    "api_base": "https://www.googleapis.com/youtube/v3",
+    "recent_videos": 15,
+    "channels": [
+      {"name": "Built From Zero Labs", "id": "UCUXWgseUFjJD3auuf9TGrIw"},
+      {"name": "Hecho Desde Cero Labs", "handle": "@hechodesdecerolabs", "id": "UCG5WkoLUH0ev1TVOPsoJJaQ"},
+      {"name": "DailyLethal", "handle": "@dailylethal"}
+    ]
+  },
+  "websites": {
+    "stats_db": "/var/lib/sealedbox-stats/stats.sqlite",
+    "export_command": ["sudo", "-n", "/usr/local/sbin/sealedbox-stats-export"],
+    "sites": [
+      {"key": "sealedbox", "label": "sealedbox.cz"},
+      {"key": "zerooverhead", "label": "zerooverhead.dev"}
+    ],
+    "nginx_logs": [
+      {
+        "key": "dailylethal",
+        "label": "dailylethal.com",
+        "access_log": "/var/log/nginx/dailylethal/access.log",
+        "page_exclude_prefixes": ["/api/"]
+      }
+    ]
+  }
+}

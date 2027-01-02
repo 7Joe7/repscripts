@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Serve the metrics dashboard directory (default ~/metrics/www) on the home network only.
+
+  metrics-dashboard-serve [--dir ~/metrics/www] [--bind 192.168.0.15] [--port 8090]
+
+It listens on 127.0.0.1 (always, for local checks) and on the --bind address, which is
+smurf's LAN address by default. It never listens on all interfaces: a wildcard --bind is
+refused. There is no login, so anyone on the home network can open the dashboard; it must
+not be published on the internet (no public hostname, tunnel route or reverse proxy).
+
+If the LAN address cannot be bound (for example the network is not up yet after boot), the
+server keeps serving on 127.0.0.1 and retries the LAN bind every 30 s until it works. If
+127.0.0.1 itself cannot be bound it exits nonzero and systemd (Restart=on-failure) retries.
+"""
+import argparse
+import functools
+import ipaddress
+import os
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+LOOPBACK = "127.0.0.1"
+DEFAULT_BIND = "192.168.0.15"
+DEFAULT_DIR = "~/metrics/www"
+DEFAULT_PORT = 8090
+RETRY_SECONDS = 30
+REQUEST_TIMEOUT = 30  # seconds a connection may sit idle
+
+
+class Handler(SimpleHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT  # a client that connects and sends nothing (or stops reading) is dropped
+
+    # Fixed types for what the dashboard polls, whatever the system's mime tables say.
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".json": "application/json",
+                      ".md": "text/markdown; charset=utf-8"}
+
+    def end_headers(self):
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def list_directory(self, path):  # no directory listings
+        self.send_error(404)
+        return None
+
+
+def make_server(directory, port, host=LOOPBACK):
+    return ThreadingHTTPServer((host, port), functools.partial(Handler, directory=directory))
+
+
+def serve_lan(directory, bind, port, stop, retry=RETRY_SECONDS):
+    """Bind the LAN address, retrying every `retry` seconds, then serve until `stop` is set."""
+    failed = False
+    while not stop.is_set():
+        try:
+            server = make_server(directory, port, bind)
+        except OSError as error:
+            if not failed:  # one line, not one every 30 s
+                print(f"cannot bind {bind}:{port} ({error}); retrying every {retry:g} s", flush=True)
+                failed = True
+            stop.wait(retry)
+            continue
+        print(f"serving {directory} on http://{bind}:{port}", flush=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        stop.wait()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        return
+
+
+def bind_address(value):
+    address = ipaddress.IPv4Address(value)  # ValueError for anything else
+    if address.is_unspecified:
+        raise ValueError("a wildcard address is not allowed")
+    return str(address)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", default=DEFAULT_DIR)
+    parser.add_argument("--bind", type=bind_address, default=DEFAULT_BIND,
+                        help="LAN address to listen on besides 127.0.0.1 (IPv4, never 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args()
+    directory = os.path.expanduser(args.dir)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    server = make_server(directory, args.port)
+    port = server.server_address[1]
+    print(f"serving {directory} on http://{LOOPBACK}:{port}", flush=True)
+    stop = threading.Event()
+    if args.bind != LOOPBACK:
+        threading.Thread(target=serve_lan, args=(directory, args.bind, port, stop), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
